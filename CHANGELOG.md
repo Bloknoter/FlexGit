@@ -3,7 +3,7 @@
 All notable changes to this library are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the library uses [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [2.3.0] - 2026-12-03
 
 ### Added
 - `StashEntry`: `Branch` (null for a detached HEAD), `Description` (the message without the "On branch: " prefix), `HasMessage`, `BaseSha` and `HasUntrackedFiles`.
