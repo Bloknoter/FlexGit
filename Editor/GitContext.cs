@@ -105,6 +105,15 @@ namespace FlexGit
             request.StandardInput = GitArguments.NulSeparatedPaths(repositoryPaths.Select(GitArguments.LiteralPathspec));
         }
 
+        /// <summary>Id of the empty tree (what diffs compare against on a branch without commits). Caller holds the lock.</summary>
+        public async Task<string> ReadEmptyTreeAsync(CancellationToken cancellationToken)
+        {
+            var request = Request("hash-object", "-t", "tree", "--stdin");
+            request.ReadOnly = true;
+            request.StandardInput = new byte[0];
+            return (await RunCheckedAsync(request, cancellationToken).ConfigureAwait(false)).StandardOutput.Trim();
+        }
+
         public async Task<string?> TryRevParseAsync(string revision, CancellationToken cancellationToken)
         {
             var request = Request("rev-parse", "--verify", "--quiet", "--end-of-options", revision + "^{commit}");

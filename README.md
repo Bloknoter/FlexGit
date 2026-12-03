@@ -74,8 +74,8 @@ if (push.Status == PushStatus.Rejected) { /* someone pushed first: pull, then pu
 | `repo.Remotes` | `ListAsync`, `GetAsync`, `AddAsync`, `SetUrlAsync`, `AddOrUpdateAsync`, `RemoveAsync`, `RenameAsync` |
 | `repo.Tags` | `ListAsync`, `ExistsAsync`, `CreateAsync`, `DeleteAsync`, `PushAsync`, `PushAllAsync`, `DeleteRemoteAsync` |
 | `repo.History` | `GetLogAsync`, `GetCommitAsync`, `ReadFileAsync` |
-| `repo.Diff` | `GetWorkingTreeDiffAsync` |
-| `repo.Stash` | `PushAsync`, `ListAsync`, `ApplyAsync`, `PopAsync`, `DropAsync`, `ClearAsync` |
+| `repo.Diff` | `GetWorkingTreeDiffAsync`, `GetStashFileDiffAsync` |
+| `repo.Stash` | `PushAsync`, `ListAsync`, `GetFilesAsync`, `ApplyAsync`, `PopAsync`, `BranchAsync`, `RenameAsync`, `DropAsync`, `ClearAsync`, `GetApplyInProgressAsync`, `FinishApplyAsync`, `UndoApplyAsync` |
 | `repo.Conflicts` | `ListAsync`, `GetOverviewAsync`, `GetFileAsync`, `ResolveAsync`, `RestoreConflictAsync`, `TakeOursAsync`, `TakeTheirsAsync`, `MarkResolvedAsync`, `MarkAllResolvedAsync`, `HasConflictMarkersAsync` |
 | `repo.Rebase` | `StartAsync`, `ContinueAsync`, `SkipAsync`, `AbortAsync`, `IsInProgress` |
 | `repo.Config` | `GetAsync`, `SetAsync`, `UnsetAsync`, `GetUserIdentityAsync`, `SetUserIdentityAsync` |
@@ -118,7 +118,7 @@ await repo.ContinueMergeAsync();                                  // or repo.Reb
 - `ResolveAsync(file, ConflictChoice.Theirs)` applies one choice to every hunk. `file.GetResolvedText(...)` previews the result without writing.
 - Choosing `Ours` for every hunk keeps the other side's changes that merged cleanly. `TakeOursAsync` takes our whole version of the file instead.
 - `RestoreConflictAsync(paths, ConflictMarkerStyle.Diff3)` rewrites a still-unmerged file with all its original hunks, discarding edits made to it since.
-- During a rebase, "ours" is the branch you rebase onto and "theirs" is your commit. After a conflicted stash pop the stash is kept, so drop it after resolving.
+- During a rebase, "ours" is the branch you rebase onto and "theirs" is your commit. After a conflicted stash apply or pop, `Operation` is `None` and the stash is kept: finish with `repo.Stash.FinishApplyAsync` instead of continuing a merge (see [Stashes](#stashes)).
 - Hunks come from the conflict markers in the working-tree file, so manual edits are picked up. The `conflict-marker-size` attribute is respected. Text that isn't UTF-8 is copied byte for byte (custom text is written as UTF-8).
 
 ### Showing a file's changes
@@ -145,6 +145,43 @@ foreach (var entry in (await repo.GetStatusAsync()).Entries)
 - Untracked files are diffed as every line added. Deleted files show every old line as removed.
 - Pass the rename's old path (`StatusEntry.OriginalPath`) so a staged rename is reported as `Renamed` with only the edited lines. A move that isn't staged is a deletion plus an untracked file, as in git.
 - Git LFS files have no hunks, because git only compares LFS pointers. `OldSize` and `NewSize` are the sizes of the real content.
+
+### Stashes
+
+```csharp
+var pushed = await repo.Stash.PushAsync("half-done refactor", paths: ticked);   // NothingToStash, or Succeeded with pushed.Stash
+foreach (var stash in await repo.Stash.ListAsync())
+{
+    // stash.Branch (null when HEAD was detached), stash.Description, stash.HasMessage, stash.Date, stash.BaseSha
+    foreach (var file in await repo.Stash.GetFilesAsync(stash))         // file.Change, file.IsUntracked, file.OriginalPath
+    {
+        var diff = await repo.Diff.GetStashFileDiffAsync(stash, file.Path, originalPath: file.OriginalPath);
+        var content = await repo.History.ReadFileAsync(file.Revision, file.Path);   // not for deleted files
+    }
+}
+
+var result = await repo.Stash.PopAsync(stash, new StashApplyOptions { MergeWithLocalChanges = true });
+switch (result.Status)
+{
+    case StashStatus.Succeeded: break;
+    case StashStatus.LocalChangesWouldBeOverwritten:      // result.Paths: files with local changes the stash also changes
+    case StashStatus.UntrackedFilesWouldBeOverwritten:    // result.Paths: untracked files of the stash that already exist
+        break;                                            // nothing was changed
+    case StashStatus.Conflicts:                           // result.Paths: the unmerged files; the stash is kept
+        // resolve with repo.Conflicts, then:
+        await repo.Stash.FinishApplyAsync(dropStash: true);   // Conflicts again while unmerged files remain
+        // or go back to exactly before the apply:
+        // await repo.Stash.UndoApplyAsync();
+        break;
+}
+```
+
+- Methods that take a `StashEntry` find the stash by its commit, so an out-of-date list never applies or drops the wrong one: a stash that is gone gives `NotFound`. The `int` overloads use the position in the list as it is when they run.
+- Before git changes anything, apply, pop and branch refuse (`Failed`) during a merge, rebase, cherry-pick or revert, with unmerged files, or while an earlier stash apply that stopped on conflicts isn't finished or undone.
+- `MergeWithLocalChanges` merges the stash into files that also have local changes; in conflicts "ours" is the local version and "theirs" the stash. After a clean merge, what was staged stays staged exactly. `RestoreIndex` restores which changes were staged (`--index`); the two can't be combined.
+- A conflicted apply is recorded in the git directory, so `GetApplyInProgressAsync` still finds it after a restart. `UndoApplyAsync` restores the index and the files of every path the stash touches (and only those) to what they were before the apply. The record goes away by itself once it no longer applies: after a commit, or once nothing of the apply is left. Its undo data is kept reachable by a ref under `refs/flexgit/`, which `History.GetLogAsync` with `AllRefs` leaves out.
+- `BranchAsync(name, stash)` creates a branch at the stash's base commit and applies the stash there with its staging (`git stash branch`). It needs no tracked local changes, so it can't stop half-applied.
+- `RenameAsync` changes the message. The stash keeps its commit, branch and date, and moves to the top of the list.
 
 ### Results, errors, cancellation
 

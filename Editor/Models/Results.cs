@@ -82,20 +82,48 @@ namespace FlexGit
     public enum StashStatus
     {
         Succeeded,
+        /// <summary>Push only: there were no local changes, so no stash was created.</summary>
         NothingToStash,
+        /// <summary>The stash was applied with conflicts (<see cref="StashResult.Paths"/>). It can be finished or undone.</summary>
         Conflicts,
+        /// <summary>
+        /// Local changes overlap the stash (<see cref="StashResult.Paths"/>); nothing was changed. Apply with
+        /// <see cref="StashApplyOptions.MergeWithLocalChanges"/> to merge them, or commit/stash them first.
+        /// </summary>
         LocalChangesWouldBeOverwritten,
+        /// <summary>The stash doesn't exist (any more), or there is no stash apply to finish or undo.</summary>
         NotFound,
-        Failed
+        Failed,
+        /// <summary>Untracked files of the stash already exist on disk (<see cref="StashResult.Paths"/>); nothing was changed.</summary>
+        UntrackedFilesWouldBeOverwritten,
+        /// <summary>A branch with that name already exists; nothing was changed.</summary>
+        AlreadyExists
     }
 
-    /// <summary>Result of stash push/apply/pop.</summary>
+    /// <summary>Result of stash push, apply, pop, branch, undo and finish.</summary>
     public sealed class StashResult : GitOperationResult<StashStatus>
     {
-        internal StashResult(StashStatus status, string message, GitError? error)
+        private static readonly string[] s_noPaths = new string[0];
+
+        internal StashResult(StashStatus status, string message, GitError? error, StashEntry? stash = null, IReadOnlyList<string>? paths = null)
             : base(status, message, error)
         {
+            Stash = stash;
+            Paths = paths ?? s_noPaths;
         }
+
+        /// <summary>
+        /// After a push, the stash that was created (null for <see cref="StashStatus.NothingToStash"/>). After apply, pop,
+        /// branch, undo or finish, the stash that was used, as it was listed before the operation.
+        /// </summary>
+        public StashEntry? Stash { get; }
+
+        /// <summary>
+        /// The blocking paths for <see cref="StashStatus.LocalChangesWouldBeOverwritten"/> and
+        /// <see cref="StashStatus.UntrackedFilesWouldBeOverwritten"/>, or the conflicted paths for
+        /// <see cref="StashStatus.Conflicts"/>. Empty otherwise.
+        /// </summary>
+        public IReadOnlyList<string> Paths { get; }
 
         public override bool Succeeded => Status == StashStatus.Succeeded;
     }

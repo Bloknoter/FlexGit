@@ -33,7 +33,7 @@ namespace FlexGit
             request.AddIf(query.FirstParentOnly, "--first-parent");
 
             if (query.AllRefs)
-                request.Add("--all");
+                request.Add("--exclude=refs/flexgit/*").Add("--all"); // FlexGit's internal undo data (stash apply backups)
             else if (query.Revision != null)
                 request.Add("--end-of-options").Add(GitArguments.EnsureSafeRef(query.Revision, nameof(query.Revision)));
             // else: git defaults to HEAD (and reports an unborn branch distinctly).
