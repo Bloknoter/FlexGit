@@ -10,13 +10,15 @@ namespace FlexGit
     /// <summary>One <c>diff --git</c> section of a patch.</summary>
     internal sealed class DiffSection
     {
-        public DiffSection(string oldPath, string newPath, DiffChangeKind change, bool isBinary, string? oldObjectId, IReadOnlyList<DiffHunk> hunks)
+        public DiffSection(string oldPath, string newPath, DiffChangeKind change, bool isBinary, string? oldObjectId, string? newObjectId,
+            IReadOnlyList<DiffHunk> hunks)
         {
             OldPath = oldPath;
             NewPath = newPath;
             Change = change;
             IsBinary = isBinary;
             OldObjectId = oldObjectId;
+            NewObjectId = newObjectId;
             Hunks = hunks;
         }
 
@@ -31,6 +33,9 @@ namespace FlexGit
 
         /// <summary>Old blob id from the <c>index</c> line (full with <c>--full-index</c>); null when the file is new.</summary>
         public string? OldObjectId { get; }
+
+        /// <summary>New blob id from the <c>index</c> line; null when the file was deleted.</summary>
+        public string? NewObjectId { get; }
 
         public IReadOnlyList<DiffHunk> Hunks { get; }
     }
@@ -122,6 +127,7 @@ namespace FlexGit
             string? renameFrom = null;
             string? renameTo = null;
             string? oldObjectId = null;
+            string? newObjectId = null;
             var change = DiffChangeKind.Modified;
             var isBinary = false;
 
@@ -140,7 +146,7 @@ namespace FlexGit
                 else if (line.StartsWith("rename to ", StringComparison.Ordinal))
                     renameTo = Unquote(line.Substring("rename to ".Length));
                 else if (line.StartsWith("index ", StringComparison.Ordinal))
-                    oldObjectId = ParseOldObjectId(line.Substring("index ".Length));
+                    ParseObjectIds(line.Substring("index ".Length), out oldObjectId, out newObjectId);
                 else if (line.StartsWith("Binary files ", StringComparison.Ordinal) || line == "GIT binary patch")
                     isBinary = true;
             }
@@ -156,9 +162,9 @@ namespace FlexGit
             }
 
             if (renameFrom != null && renameTo != null)
-                return new DiffSection(renameFrom, renameTo, DiffChangeKind.Renamed, isBinary, oldObjectId, hunks);
+                return new DiffSection(renameFrom, renameTo, DiffChangeKind.Renamed, isBinary, oldObjectId, newObjectId, hunks);
             var path = headerPath ?? string.Empty;
-            return new DiffSection(path, path, change, isBinary, oldObjectId, hunks);
+            return new DiffSection(path, path, change, isBinary, oldObjectId, newObjectId, hunks);
         }
 
         private static DiffHunk ParseHunk(byte[] output, List<LineRange> lines, ref int index, Match header)
@@ -247,13 +253,20 @@ namespace FlexGit
             return string.Equals(path, newName.Substring(2), StringComparison.Ordinal) ? path : null;
         }
 
-        private static string? ParseOldObjectId(string indexLine)
+        /// <summary>Reads "&lt;old&gt;..&lt;new&gt; [mode]"; an all-zero id (no file on that side) becomes null.</summary>
+        private static void ParseObjectIds(string indexLine, out string? oldObjectId, out string? newObjectId)
         {
+            oldObjectId = null;
+            newObjectId = null;
             var separator = indexLine.IndexOf("..", StringComparison.Ordinal);
             if (separator <= 0)
-                return null;
-            var id = indexLine.Substring(0, separator);
-            return id.Trim('0').Length == 0 ? null : id;
+                return;
+            var oldId = indexLine.Substring(0, separator);
+            var rest = indexLine.Substring(separator + 2);
+            var space = rest.IndexOf(' ');
+            var newId = space < 0 ? rest : rest.Substring(0, space);
+            oldObjectId = oldId.Trim('0').Length == 0 ? null : oldId;
+            newObjectId = newId.Trim('0').Length == 0 ? null : newId;
         }
 
         /// <summary>Undoes git's C-style quoting (<c>"a\"b\303\244"</c>); unquoted text is returned as is.</summary>

@@ -54,31 +54,4 @@ namespace FlexGit
         /// <summary>Move the branch and discard all changes in index and working tree. Destructive.</summary>
         Hard
     }
-
-    /// <summary>One entry of <c>git stash list</c>.</summary>
-    public sealed class StashEntry
-    {
-        internal StashEntry(int index, string name, string sha, string message, DateTimeOffset? date)
-        {
-            Index = index;
-            Name = name;
-            Sha = sha;
-            Message = message;
-            Date = date;
-        }
-
-        /// <summary>Position in the stash list (0 = newest).</summary>
-        public int Index { get; }
-
-        /// <summary>Stash ref, e.g. "stash@{0}".</summary>
-        public string Name { get; }
-
-        public string Sha { get; }
-
-        public string Message { get; }
-
-        public DateTimeOffset? Date { get; }
-
-        public override string ToString() => $"{Name}: {Message}";
-    }
 }

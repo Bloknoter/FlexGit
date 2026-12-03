@@ -3,6 +3,23 @@
 All notable changes to this library are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the library uses [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- `StashEntry`: `Branch` (null for a detached HEAD), `Description` (the message without the "On branch: " prefix), `HasMessage`, `BaseSha` and `HasUntrackedFiles`.
+- `StashResult.Stash` (the stash created, applied or popped) and `StashResult.Paths` (the files that block an apply, or the conflicted files). New `StashStatus` values `UntrackedFilesWouldBeOverwritten` and `AlreadyExists`.
+- `ApplyAsync`, `PopAsync` and `DropAsync` overloads that take a `StashEntry` and find it by its commit, so a list that has shifted never hits the wrong stash.
+- `StashApplyOptions`: `RestoreIndex`, and `MergeWithLocalChanges` to merge a stash into files that have local changes (ours = local, theirs = stash; staging is kept after a clean merge).
+- Checks before git changes anything: apply, pop and branch refuse during a merge/rebase/cherry-pick/revert, with unmerged files, or while a conflicted stash apply is in progress; they report untracked files of the stash that already exist, and local changes the stash would overwrite.
+- Conflicted applies are recorded: `GetApplyInProgressAsync`, `FinishApplyAsync(dropStash)` and `UndoApplyAsync`, which restores every path the stash touched (index and files) to what it was before the apply. The record survives restarts and is dropped when it no longer applies.
+- `Stash.GetFilesAsync(stash)`: the files a stash changes, untracked ones included, with the revision to read each from. `Diff.GetStashFileDiffAsync(stash, path)`: a stashed file's diff in the same `FileDiff` form as the working-tree diff.
+- `Stash.BranchAsync(name, stash)` (`git stash branch`) and `Stash.RenameAsync(stash, message)`.
+
+### Changed
+- The `int` overloads of `ApplyAsync` and `PopAsync` run the same checks, record a conflicted apply, and refuse while one is in progress.
+- `PushAsync` detects `NothingToStash` from the stash list instead of git's message.
+- `History.GetLogAsync` with `AllRefs` leaves out `refs/flexgit/*`, where the undo data of a conflicted stash apply is kept.
+
 ## [2.2.0] - 2026-11-21
 
 ### Added

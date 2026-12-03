@@ -70,22 +70,106 @@ namespace FlexGit
                 if (section == null)
                     return await DiffUnchangedOrUntrackedAsync(repositoryPath, fullPath, newSize, isLfs, attributes, cancellationToken).ConfigureAwait(false);
 
-                var hunks = section.Hunks;
-                long? oldSize = null;
+                // The new side is the working-tree file (real content even for LFS).
+                return await ToFileDiffAsync(section, repositoryPath, isLfs, newSize, false, cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        /// <summary>
+        /// Compares one file of a stash with the commit the stash was based on: what applying the stash would change, in the
+        /// same <see cref="FileDiff"/> form as <see cref="GetWorkingTreeDiffAsync"/>. Files that were untracked when they were
+        /// stashed are <see cref="DiffChangeKind.Added"/> with <see cref="FileDiff.IsUntracked"/> and every line added.
+        /// </summary>
+        /// <remarks>
+        /// Runs <c>git diff-tree -p</c> with the same pinned options as the working-tree diff. Binary and Git LFS files follow
+        /// the same rules: no hunks, and LFS sizes are the real content's sizes, read from the pointers.
+        /// <see cref="FileDiff.OldSize"/> is the size in the base commit, <see cref="FileDiff.NewSize"/> the size in the stash.
+        /// A path the stash doesn't change returns <see cref="DiffChangeKind.None"/> with no sizes. The stash doesn't need to
+        /// be listed any more, as long as git still has its commit.
+        /// </remarks>
+        /// <param name="stash">The stash, from <see cref="StashCommands.ListAsync"/>.</param>
+        /// <param name="path">The file, absolute or relative to the repository root (<see cref="StashFile.Path"/>).</param>
+        /// <param name="contextLines">Unchanged lines shown around each change (git's default is 3).</param>
+        /// <param name="originalPath">For a renamed file, the path in the base commit (<see cref="StashFile.OriginalPath"/>).</param>
+        /// <exception cref="ArgumentOutOfRangeException"><paramref name="contextLines"/> is negative.</exception>
+        /// <exception cref="GitCommandException">git failed, for example because the stash commit no longer exists.</exception>
+        public async Task<FileDiff> GetStashFileDiffAsync(StashEntry stash, string path, int contextLines = 3, string? originalPath = null,
+            CancellationToken cancellationToken = default)
+        {
+            if (stash == null)
+                throw new ArgumentNullException(nameof(stash));
+            if (contextLines < 0)
+                throw new ArgumentOutOfRangeException(nameof(contextLines), "Context lines cannot be negative.");
+            var sha = GitArguments.EnsureSafeRef(stash.Sha, nameof(stash));
+            var baseRevision = StashCommands.BaseRevision(stash);
+            var repositoryPath = Context.ToRepositoryPath(path);
+            var repositoryOriginalPath = string.IsNullOrWhiteSpace(originalPath) ? null : Context.ToRepositoryPath(originalPath!);
+            var pathspecs = new List<string> { repositoryPath };
+            if (repositoryOriginalPath != null && !string.Equals(repositoryOriginalPath, repositoryPath, StringComparison.Ordinal))
+                pathspecs.Add(repositoryOriginalPath);
+
+            using (await Context.LockAsync(cancellationToken).ConfigureAwait(false))
+            {
+                var attributes = await ReadAttributesAsync(repositoryPath, cancellationToken).ConfigureAwait(false);
+                var isLfs = attributes.TryGetValue("filter", out var filter) && filter == "lfs";
+
+                var request = PatchRequest("diff-tree", new[] { "-r", "--no-commit-id", baseRevision, sha }, pathspecs,
+                    isLfs ? Math.Max(contextLines, LfsPointerContextLines) : contextLines);
+                var result = await Context.RunCheckedAsync(request, cancellationToken).ConfigureAwait(false);
+                var section = DiffParser.Parse(result.StandardOutputBytes)
+                    .FirstOrDefault(s => string.Equals(s.NewPath, repositoryPath, StringComparison.Ordinal));
+                if (section != null)
+                    return await ToFileDiffAsync(section, repositoryPath, isLfs, null, true, cancellationToken).ConfigureAwait(false);
+
+                var none = new DiffHunk[0];
+                if (!stash.HasUntrackedFiles)
+                    return new FileDiff(repositoryPath, null, DiffChangeKind.None, false, false, isLfs, null, null, none);
+
+                var untracked = await FindUntrackedBlobAsync(sha + "^3", repositoryPath, cancellationToken).ConfigureAwait(false);
+                if (untracked == null)
+                    return new FileDiff(repositoryPath, null, DiffChangeKind.None, false, false, isLfs, null, null, none);
+
+                var (blobId, size) = untracked.Value;
                 if (isLfs)
                 {
-                    // git compared pointers: take the real size from the old pointer and hide the pointer lines.
-                    oldSize = DiffParser.ParseLfsPointerSize(hunks.SelectMany(h => h.Lines).Where(l => l.Kind != DiffLineKind.Added).Select(l => l.Text));
-                    hunks = new DiffHunk[0];
+                    // Stashed untracked files went through the clean filter: the blob is the pointer.
+                    var pointer = size <= 1024 ? await ReadBlobAsync(blobId, cancellationToken).ConfigureAwait(false) : null;
+                    var realSize = pointer == null ? null : DiffParser.ParseLfsPointerSize(SplitText(pointer));
+                    return new FileDiff(repositoryPath, null, DiffChangeKind.Added, true, false, true, null, realSize ?? size, none);
                 }
-                if (oldSize == null && section.OldObjectId != null)
-                    oldSize = await ReadObjectSizeAsync(section.OldObjectId, cancellationToken).ConfigureAwait(false);
-                if (section.Change == DiffChangeKind.Deleted)
-                    newSize = null; // also when only the index entry was removed and the file is still on disk (untracked)
-
-                return new FileDiff(repositoryPath, section.Change == DiffChangeKind.Renamed ? section.OldPath : null, section.Change,
-                    false, section.IsBinary, isLfs, oldSize, newSize, hunks);
+                return await CreateAddedDiffAsync(repositoryPath, size, attributes,
+                    async () => TextOrNull(await ReadBlobAsync(blobId, cancellationToken).ConfigureAwait(false))).ConfigureAwait(false);
             }
+        }
+
+        /// <summary>
+        /// Turns a patch section into a <see cref="FileDiff"/>. The new size is <paramref name="workingTreeSize"/>, or with
+        /// <paramref name="newSideIsBlob"/> the size of the new blob (the LFS pointer's size for LFS files). Caller holds the lock.
+        /// </summary>
+        private async Task<FileDiff> ToFileDiffAsync(DiffSection section, string repositoryPath, bool isLfs, long? workingTreeSize, bool newSideIsBlob,
+            CancellationToken cancellationToken)
+        {
+            var hunks = section.Hunks;
+            long? oldSize = null;
+            var newSize = workingTreeSize;
+            if (isLfs)
+            {
+                // git compared pointers: take the real sizes from the pointers and hide the pointer lines.
+                var lines = hunks.SelectMany(h => h.Lines).ToList();
+                oldSize = DiffParser.ParseLfsPointerSize(lines.Where(l => l.Kind != DiffLineKind.Added).Select(l => l.Text));
+                if (newSideIsBlob)
+                    newSize = DiffParser.ParseLfsPointerSize(lines.Where(l => l.Kind != DiffLineKind.Removed).Select(l => l.Text));
+                hunks = new DiffHunk[0];
+            }
+            if (oldSize == null && section.OldObjectId != null)
+                oldSize = await ReadObjectSizeAsync(section.OldObjectId, cancellationToken).ConfigureAwait(false);
+            if (newSideIsBlob && newSize == null && section.NewObjectId != null)
+                newSize = await ReadObjectSizeAsync(section.NewObjectId, cancellationToken).ConfigureAwait(false);
+            if (section.Change == DiffChangeKind.Deleted)
+                newSize = null; // also when only the index entry was removed and the file is still on disk (untracked)
+
+            return new FileDiff(repositoryPath, section.Change == DiffChangeKind.Renamed ? section.OldPath : null, section.Change,
+                false, section.IsBinary, isLfs, oldSize, newSize, hunks);
         }
 
         /// <summary>No diff from git: the file is unchanged, untracked (git doesn't diff those) or missing. Caller holds the lock.</summary>
@@ -104,37 +188,81 @@ namespace FlexGit
             if (isLfs)
                 return new FileDiff(repositoryPath, null, DiffChangeKind.Added, true, false, true, null, size, none);
 
-            // git's rules: the binary attribute (-diff), a NUL byte near the start, or a file above core.bigFileThreshold.
+            return await CreateAddedDiffAsync(repositoryPath, size.Value, attributes, () => ReadTextOrNullAsync(fullPath, cancellationToken))
+                .ConfigureAwait(false);
+        }
+
+        /// <summary>
+        /// The diff of an untracked file: every line added, or binary by git's rules (the binary attribute <c>-diff</c>, a NUL
+        /// byte near the start, or a file above core.bigFileThreshold). <paramref name="readTextOrNull"/> returns null for binary content.
+        /// </summary>
+        private static async Task<FileDiff> CreateAddedDiffAsync(string repositoryPath, long size, IReadOnlyDictionary<string, string> attributes,
+            Func<Task<byte[]?>> readTextOrNull)
+        {
             var isBinary = (attributes.TryGetValue("diff", out var diff) && diff == "unset") || size > BigFileThreshold;
-            var content = isBinary ? null : await ReadTextOrNullAsync(fullPath, cancellationToken).ConfigureAwait(false);
+            var content = isBinary ? null : await readTextOrNull().ConfigureAwait(false);
             return content == null
-                ? new FileDiff(repositoryPath, null, DiffChangeKind.Added, true, true, false, null, size, none)
+                ? new FileDiff(repositoryPath, null, DiffChangeKind.Added, true, true, false, null, size, new DiffHunk[0])
                 : new FileDiff(repositoryPath, null, DiffChangeKind.Added, true, false, false, null, size, DiffParser.CreateAddedHunks(content));
         }
+
+        /// <summary>Blob id and size of a file in a tree (<c>ls-tree -l</c>), or null when it isn't there. Caller holds the lock.</summary>
+        private async Task<(string BlobId, long Size)?> FindUntrackedBlobAsync(string tree, string repositoryPath, CancellationToken cancellationToken)
+        {
+            var request = Context.Request("ls-tree", "-l", "-z", "--full-tree", tree, "--", GitArguments.LiteralPathspec(repositoryPath));
+            request.ReadOnly = true;
+            var result = await Context.RunCheckedAsync(request, cancellationToken).ConfigureAwait(false);
+            foreach (var record in StashParser.SplitNul(result.StandardOutput))
+            {
+                // "<mode> SP <type> SP <object> SP+ <size> TAB <path>"
+                var tab = record.IndexOf('\t');
+                if (tab < 0 || !string.Equals(record.Substring(tab + 1), repositoryPath, StringComparison.Ordinal))
+                    continue;
+                var fields = record.Substring(0, tab).Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+                if (fields.Length < 4 || fields[1] != "blob")
+                    continue;
+                if (long.TryParse(fields[3], NumberStyles.None, CultureInfo.InvariantCulture, out var size))
+                    return (fields[2], size);
+            }
+            return null;
+        }
+
+        /// <summary>Raw content of a blob, as git stores it. Caller holds the lock.</summary>
+        private async Task<byte[]> ReadBlobAsync(string blobId, CancellationToken cancellationToken)
+        {
+            var request = Context.Request("cat-file", "blob", blobId);
+            request.ReadOnly = true;
+            return (await Context.RunCheckedAsync(request, cancellationToken).ConfigureAwait(false)).StandardOutputBytes;
+        }
+
+        private static byte[]? TextOrNull(byte[] content) =>
+            Array.IndexOf(content, (byte)0, 0, Math.Min(content.Length, BinaryProbeLength)) >= 0 ? null : content;
+
+        private static IEnumerable<string> SplitText(byte[] content) =>
+            System.Text.Encoding.UTF8.GetString(content).Split('\n').Select(l => l.TrimEnd('\r'));
 
         /// <summary>Runs diff-index against HEAD, or against the empty tree on a branch without commits. Caller holds the lock.</summary>
         private async Task<List<DiffSection>> RunDiffIndexAsync(IReadOnlyList<string> repositoryPaths, int contextLines, CancellationToken cancellationToken)
         {
-            var result = await Context.RunAsync(DiffIndexRequest("HEAD", repositoryPaths, contextLines), cancellationToken).ConfigureAwait(false);
+            var result = await Context.RunAsync(PatchRequest("diff-index", new[] { "HEAD" }, repositoryPaths, contextLines), cancellationToken).ConfigureAwait(false);
             if (!result.Succeeded && await Context.TryRevParseAsync("HEAD", cancellationToken).ConfigureAwait(false) == null)
             {
-                var emptyTree = Context.Request("hash-object", "-t", "tree", "--stdin");
-                emptyTree.ReadOnly = true;
-                emptyTree.StandardInput = new byte[0];
-                var treeId = (await Context.RunCheckedAsync(emptyTree, cancellationToken).ConfigureAwait(false)).StandardOutput.Trim();
-                result = await Context.RunAsync(DiffIndexRequest(treeId, repositoryPaths, contextLines), cancellationToken).ConfigureAwait(false);
+                var treeId = await Context.ReadEmptyTreeAsync(cancellationToken).ConfigureAwait(false);
+                result = await Context.RunAsync(PatchRequest("diff-index", new[] { treeId }, repositoryPaths, contextLines), cancellationToken).ConfigureAwait(false);
             }
             result.EnsureSuccess();
             return DiffParser.Parse(result.StandardOutputBytes);
         }
 
-        private GitRunRequest DiffIndexRequest(string tree, IReadOnlyList<string> repositoryPaths, int contextLines)
+        /// <summary>A patch from plumbing (<c>diff-index</c> or <c>diff-tree</c>) in the format <see cref="DiffParser"/> reads.</summary>
+        private GitRunRequest PatchRequest(string command, IEnumerable<string> revisions, IReadOnlyList<string> repositoryPaths, int contextLines)
         {
             // Plumbing ignores diff.noprefix, diff.external, color.diff and similar user settings; the flags pin the rest.
-            var request = Context.Request("diff-index", "--patch", "--full-index", "--find-renames", "--no-color", "--no-ext-diff",
-                "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", "--unified=" + contextLines.ToString(CultureInfo.InvariantCulture),
-                tree, "--");
+            var request = Context.Request(command, "--patch", "--full-index", "--find-renames", "--no-color", "--no-ext-diff",
+                "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", "--unified=" + contextLines.ToString(CultureInfo.InvariantCulture));
             request.ReadOnly = true;
+            request.Arguments.AddRange(revisions);
+            request.Add("--");
             request.Arguments.AddRange(repositoryPaths.Select(GitArguments.LiteralPathspec));
             return request;
         }

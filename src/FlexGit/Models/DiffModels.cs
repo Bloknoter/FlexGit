@@ -98,8 +98,10 @@ namespace FlexGit
     }
 
     /// <summary>
-    /// The difference between a file in HEAD and in the working tree (staged and unstaged changes together), as
-    /// <c>git diff HEAD</c> shows it. Returned by <see cref="DiffCommands.GetWorkingTreeDiffAsync"/>.
+    /// The difference between two versions of a file. From <see cref="DiffCommands.GetWorkingTreeDiffAsync"/>: HEAD against
+    /// the working tree (staged and unstaged changes together), as <c>git diff HEAD</c> shows it. From
+    /// <see cref="DiffCommands.GetStashFileDiffAsync"/>: the stash's base commit against the stash. "Old" below is HEAD or
+    /// the base commit, "new" the working tree or the stash.
     /// </summary>
     public sealed class FileDiff
     {
@@ -120,14 +122,14 @@ namespace FlexGit
         /// <summary>Path relative to the repository root, with '/' separators.</summary>
         public string Path { get; }
 
-        /// <summary>The path in HEAD when the file was renamed (<see cref="DiffChangeKind.Renamed"/>), otherwise null.</summary>
+        /// <summary>The old path when the file was renamed (<see cref="DiffChangeKind.Renamed"/>), otherwise null.</summary>
         public string? OldPath { get; }
 
         public DiffChangeKind Change { get; }
 
         public bool HasChanges => Change != DiffChangeKind.None;
 
-        /// <summary>The file is new and not staged. Its diff is every line added.</summary>
+        /// <summary>The file is new and not staged (in a stash: it was untracked when it was stashed). Its diff is every line added.</summary>
         public bool IsUntracked { get; }
 
         /// <summary>git considers the content binary, so there are no hunks: show <see cref="OldSize"/>/<see cref="NewSize"/> instead.</summary>
@@ -140,12 +142,12 @@ namespace FlexGit
         public bool IsLfs { get; }
 
         /// <summary>
-        /// Size in bytes of the HEAD version as git stores it; null when the file is not in HEAD. For an unchanged file
-        /// this is the working-tree size, like <see cref="NewSize"/>.
+        /// Size in bytes of the old version as git stores it; null when the file doesn't exist there. For a working-tree
+        /// diff of an unchanged file this is the working-tree size, like <see cref="NewSize"/>.
         /// </summary>
         public long? OldSize { get; }
 
-        /// <summary>Size in bytes of the working-tree file; null when it doesn't exist there.</summary>
+        /// <summary>Size in bytes of the new version (the working-tree file, or the file in the stash); null when it doesn't exist there.</summary>
         public long? NewSize { get; }
 
         /// <summary>Changed blocks in file order; empty for binary, LFS and unchanged files.</summary>

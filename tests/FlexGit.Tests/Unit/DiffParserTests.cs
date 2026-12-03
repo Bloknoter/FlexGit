@@ -36,6 +36,7 @@ public class DiffParserTests
         Assert.AreEqual(DiffChangeKind.Modified, section.Change);
         Assert.IsFalse(section.IsBinary);
         Assert.AreEqual("1111111111111111111111111111111111111111", section.OldObjectId);
+        Assert.AreEqual("2222222222222222222222222222222222222222", section.NewObjectId);
         Assert.AreEqual(2, section.Hunks.Count);
 
         var first = section.Hunks[0];
@@ -83,6 +84,7 @@ public class DiffParserTests
 
         Assert.AreEqual(DiffChangeKind.Added, section.Change);
         Assert.IsNull(section.OldObjectId);
+        Assert.AreEqual("45b983be36b73c0788dc9cbcb76cbb80fc7bb057", section.NewObjectId);
         AssertSequence(new[] { "+hi [-|1]", "+there [-|2]" }, section.Hunks.Single().Lines.Select(Describe).ToArray());
     }
 
@@ -101,6 +103,7 @@ public class DiffParserTests
 
         Assert.AreEqual(DiffChangeKind.Deleted, section.Change);
         Assert.AreEqual("de980441c3ab03a8c07dda1ad27b8a11f39deb1e", section.OldObjectId);
+        Assert.IsNull(section.NewObjectId);
         AssertSequence(new[] { "-a [1|-]", "-b [2|-]" }, section.Hunks.Single().Lines.Select(Describe).ToArray());
     }
 
