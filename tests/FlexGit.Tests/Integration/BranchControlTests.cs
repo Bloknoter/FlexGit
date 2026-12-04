@@ -176,6 +176,30 @@ public class BranchControlTests
 
     [TestMethod]
     [Timeout(120_000)]
+    public async Task Count_ExplicitTips_MatchesTheLog()
+    {
+        using var sandbox = GitSandbox.Create();
+        var repo = await sandbox.InitRepositoryAsync("repo");
+        await sandbox.CommitFileAsync(repo, "a.txt", "1\n", "Base");
+        await sandbox.GitAsync(repo.WorkingDirectory, "switch", "--quiet", "-c", "feature");
+        await sandbox.CommitFileAsync(repo, "f.txt", "1\n", "Feature 1");
+        await sandbox.CommitFileAsync(repo, "f.txt", "2\n", "Feature 2");
+        await sandbox.GitAsync(repo.WorkingDirectory, "switch", "--quiet", "main");
+        await sandbox.CommitFileAsync(repo, "m.txt", "1\n", "Main 1");
+
+        var tips = new LogQuery { Revisions = new[] { "main", "feature" }, MaxCount = 1000 };
+        Assert.AreEqual((await repo.History.GetLogAsync(tips)).Count, await repo.History.CountAsync(tips));
+        Assert.AreEqual(4, await repo.History.CountAsync(tips));
+        Assert.AreEqual(2, await repo.History.CountAsync(new LogQuery { Revisions = new[] { "feature", "^main" } }));
+        Assert.AreEqual(0, await repo.History.CountAsync(new LogQuery { Revisions = new string[0], Revision = "main" }), "an empty tip list selects nothing");
+
+        var empty = await sandbox.InitRepositoryAsync("empty");
+        var missing = await Assert.ThrowsExceptionAsync<GitCommandException>(() => empty.History.CountAsync(new LogQuery { Revisions = new[] { "nope" } }));
+        Assert.AreEqual(GitErrorKind.NotFound, missing.Error.Kind, "a missing tip isn't an unborn HEAD");
+    }
+
+    [TestMethod]
+    [Timeout(120_000)]
     public async Task Count_RangesRevisionsPathsFirstParentAndUnbornHead()
     {
         using var sandbox = GitSandbox.Create();

@@ -76,18 +76,29 @@ namespace FlexGit
 
         /// <summary>
         /// Counts the commits <paramref name="query"/> selects (<c>git rev-list --count</c>) without listing them: a revision or
-        /// a range such as "main..feature", <see cref="LogQuery.AllRefs"/>, <see cref="LogQuery.Path"/> and
-        /// <see cref="LogQuery.FirstParentOnly"/> apply; <see cref="LogQuery.Skip"/> and <see cref="LogQuery.MaxCount"/> don't.
-        /// A branch without commits counts 0.
+        /// a range such as "main..feature", <see cref="LogQuery.Revisions"/>, <see cref="LogQuery.AllRefs"/>,
+        /// <see cref="LogQuery.Path"/> and <see cref="LogQuery.FirstParentOnly"/> apply; <see cref="LogQuery.Skip"/>,
+        /// <see cref="LogQuery.MaxCount"/> and <see cref="LogQuery.Order"/> don't. A branch without commits counts 0.
         /// </summary>
         /// <exception cref="GitCommandException">The revision doesn't exist (<see cref="GitErrorKind.NotFound"/>).</exception>
         public async Task<int> CountAsync(LogQuery? query = null, CancellationToken cancellationToken = default)
         {
             query ??= new LogQuery();
+            if (query.Revisions != null && query.Revisions.Count == 0)
+                return 0;
             var request = Context.Request("rev-list", "--count");
             request.ReadOnly = true;
             request.AddIf(query.FirstParentOnly, "--first-parent");
-            if (query.AllRefs)
+            if (query.Revisions != null)
+            {
+                // Tips go through stdin, as in GetLogAsync: thousands of them would overflow the command line.
+                var builder = new StringBuilder();
+                foreach (var revision in query.Revisions)
+                    builder.Append(GitArguments.EnsureSafeRef(revision, nameof(query.Revisions))).Append('\n');
+                request.Add("--stdin");
+                request.StandardInput = new UTF8Encoding(false).GetBytes(builder.ToString());
+            }
+            else if (query.AllRefs)
                 request.Add("--exclude=refs/flexgit/*").Add("--all");
             else
                 request.Add("--end-of-options").Add(query.Revision != null ? GitArguments.EnsureSafeRef(query.Revision, nameof(query.Revision)) : "HEAD");
@@ -100,7 +111,8 @@ namespace FlexGit
                 var result = await Context.RunAsync(request, cancellationToken).ConfigureAwait(false);
                 if (!result.Succeeded)
                 {
-                    if (query.Revision == null && !query.AllRefs && await Context.TryRevParseAsync("HEAD", cancellationToken).ConfigureAwait(false) == null)
+                    if (query.Revisions == null && query.Revision == null && !query.AllRefs &&
+                        await Context.TryRevParseAsync("HEAD", cancellationToken).ConfigureAwait(false) == null)
                         return 0;
                     throw new GitCommandException(result.ToError());
                 }
