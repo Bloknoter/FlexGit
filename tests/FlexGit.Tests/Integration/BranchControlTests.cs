@@ -319,6 +319,138 @@ public class BranchControlTests
         CollectionAssert.AreEqual(new[] { f[2], f[1] }, only.Commits.Select(c => c.Sha).ToArray());
     }
 
+    /// <summary>
+    /// main: a.txt, s.txt (and m.txt when <paramref name="mainMoves"/>); feature adds "dir [1]/new file.txt" and
+    /// "d/inner.txt" and changes a.txt. main is checked out.
+    /// </summary>
+    private static async Task<GitRepository> CreateMergeScenarioAsync(GitSandbox sandbox, bool mainMoves)
+    {
+        var repo = await sandbox.InitRepositoryAsync("repo");
+        await sandbox.CommitFileAsync(repo, "a.txt", "base\n", "Base a");
+        await sandbox.CommitFileAsync(repo, "s.txt", "base\n", "Base s");
+        await sandbox.GitAsync(repo.WorkingDirectory, "switch", "--quiet", "-c", "feature");
+        GitSandbox.WriteFile(repo, "dir [1]/new file.txt", "theirs\n");
+        GitSandbox.WriteFile(repo, "d/inner.txt", "theirs\n");
+        GitSandbox.WriteFile(repo, "a.txt", "feature\n");
+        await sandbox.GitAsync(repo.WorkingDirectory, "add", "--all");
+        await sandbox.GitAsync(repo.WorkingDirectory, "commit", "--quiet", "-m", "Feature");
+        await sandbox.GitAsync(repo.WorkingDirectory, "switch", "--quiet", "main");
+        if (mainMoves)
+            await sandbox.CommitFileAsync(repo, "m.txt", "main\n", "Main");
+        return repo;
+    }
+
+    [DataTestMethod]
+    [Timeout(120_000)]
+    [DataRow(false, FastForwardMode.Never, false, DisplayName = "merge --no-ff")]
+    [DataRow(false, FastForwardMode.Auto, true, DisplayName = "merge --squash")]
+    [DataRow(true, FastForwardMode.Auto, false, DisplayName = "fast-forward")]
+    [DataRow(true, FastForwardMode.Auto, true, DisplayName = "fast-forward --squash")]
+    public async Task Merge_UntrackedFilesInTheWay_ListsThemAndChangesNothing(bool fastForward, FastForwardMode mode, bool squash)
+    {
+        using var sandbox = GitSandbox.Create();
+        var repo = await CreateMergeScenarioAsync(sandbox, mainMoves: !fastForward);
+        GitSandbox.WriteFile(repo, "dir [1]/new file.txt", "mine\n");
+        GitSandbox.WriteFile(repo, "d/inner.txt", "mine too\n");
+        GitSandbox.WriteFile(repo, "unrelated.txt", "x\n");
+        var head = await repo.ResolveRevisionAsync("HEAD");
+
+        var result = await repo.MergeAsync("feature", new MergeOptions { FastForward = mode, Squash = squash });
+
+        Assert.AreEqual(MergeStatus.UntrackedFilesWouldBeOverwritten, result.Status, result.Message);
+        Assert.IsFalse(result.Succeeded);
+        CollectionAssert.AreEqual(new[] { "d/inner.txt", "dir [1]/new file.txt" }, result.BlockingUntrackedFiles.ToArray());
+        Assert.AreEqual(0, result.BlockingLocalChanges.Count);
+        Assert.AreEqual(head, await repo.ResolveRevisionAsync("HEAD"));
+        Assert.AreEqual("mine\n", GitSandbox.ReadFile(repo.WorkingDirectory, "dir [1]/new file.txt"));
+        Assert.IsFalse(File.Exists(Path.Combine(repo.GitDirectory, "SQUASH_MSG")));
+        Assert.IsFalse(File.Exists(Path.Combine(repo.GitDirectory, "MERGE_HEAD")));
+        Assert.IsTrue((await repo.GetStatusAsync()).Entries.All(e => e.IsUntracked), "only the untracked files are changed");
+    }
+
+    [TestMethod]
+    [Timeout(120_000)]
+    public async Task Merge_UntrackedFileWhereTheirFolderGoes_IsListed()
+    {
+        using var sandbox = GitSandbox.Create();
+        var repo = await CreateMergeScenarioAsync(sandbox, mainMoves: true);
+        GitSandbox.WriteFile(repo, "d", "a file where feature has a folder\n");
+
+        var result = await repo.MergeAsync("feature", new MergeOptions { FastForward = FastForwardMode.Never });
+
+        Assert.AreEqual(MergeStatus.UntrackedFilesWouldBeOverwritten, result.Status, result.Message);
+        CollectionAssert.AreEqual(new[] { "d" }, result.BlockingUntrackedFiles.ToArray());
+    }
+
+    [TestMethod]
+    [Timeout(120_000)]
+    public async Task Merge_LocalChanges_ListsTrackedFiles()
+    {
+        using var sandbox = GitSandbox.Create();
+        var repo = await CreateMergeScenarioAsync(sandbox, mainMoves: true);
+
+        GitSandbox.WriteFile(repo, "a.txt", "my edit\n");
+        var unstaged = await repo.MergeAsync("feature");
+        Assert.AreEqual(MergeStatus.LocalChangesWouldBeOverwritten, unstaged.Status, unstaged.Message);
+        CollectionAssert.AreEqual(new[] { "a.txt" }, unstaged.BlockingLocalChanges.ToArray());
+        Assert.AreEqual(0, unstaged.BlockingUntrackedFiles.Count);
+        Assert.AreEqual("my edit\n", GitSandbox.ReadFile(repo.WorkingDirectory, "a.txt"));
+
+        // Both kinds at once: local changes decide the status, both lists are filled.
+        GitSandbox.WriteFile(repo, "d/inner.txt", "mine\n");
+        var mixed = await repo.MergeAsync("feature");
+        Assert.AreEqual(MergeStatus.LocalChangesWouldBeOverwritten, mixed.Status, mixed.Message);
+        CollectionAssert.AreEqual(new[] { "a.txt" }, mixed.BlockingLocalChanges.ToArray());
+        CollectionAssert.AreEqual(new[] { "d/inner.txt" }, mixed.BlockingUntrackedFiles.ToArray());
+
+        // A real merge needs an index without staged changes, even in files the merge doesn't touch.
+        await sandbox.GitAsync(repo.WorkingDirectory, "checkout", "--", "a.txt");
+        File.Delete(Path.Combine(repo.WorkingDirectory, "d", "inner.txt"));
+        GitSandbox.WriteFile(repo, "s.txt", "staged edit\n");
+        await sandbox.GitAsync(repo.WorkingDirectory, "add", "s.txt");
+        var staged = await repo.MergeAsync("feature");
+        Assert.AreEqual(MergeStatus.LocalChangesWouldBeOverwritten, staged.Status, staged.Message);
+        CollectionAssert.AreEqual(new[] { "s.txt" }, staged.BlockingLocalChanges.ToArray());
+    }
+
+    [TestMethod]
+    [Timeout(120_000)]
+    public async Task Rebase_UntrackedFileInTheWay_ListsItAndDoesNotStart()
+    {
+        using var sandbox = GitSandbox.Create();
+        var repo = await CreateMergeScenarioAsync(sandbox, mainMoves: true);
+        await sandbox.GitAsync(repo.WorkingDirectory, "switch", "--quiet", "feature");
+        GitSandbox.WriteFile(repo, "m.txt", "mine\n");
+        var head = await repo.ResolveRevisionAsync("HEAD");
+
+        var result = await repo.Rebase.StartAsync("main");
+
+        Assert.AreEqual(RebaseStatus.UntrackedFilesWouldBeOverwritten, result.Status, result.Message);
+        CollectionAssert.AreEqual(new[] { "m.txt" }, result.BlockingUntrackedFiles.ToArray());
+        Assert.AreEqual(0, result.BlockingLocalChanges.Count);
+        Assert.IsFalse(repo.Rebase.IsInProgress);
+        Assert.AreEqual(head, await repo.ResolveRevisionAsync("HEAD"));
+        Assert.AreEqual("feature", await repo.Branches.GetCurrentNameAsync());
+    }
+
+    [TestMethod]
+    [Timeout(120_000)]
+    public async Task Rebase_TrackedChanges_ListsAllOfThem()
+    {
+        using var sandbox = GitSandbox.Create();
+        var repo = await CreateMergeScenarioAsync(sandbox, mainMoves: true);
+        await sandbox.GitAsync(repo.WorkingDirectory, "switch", "--quiet", "feature");
+        GitSandbox.WriteFile(repo, "s.txt", "unstaged\n");
+        GitSandbox.WriteFile(repo, "staged.txt", "staged\n");
+        await sandbox.GitAsync(repo.WorkingDirectory, "add", "staged.txt");
+
+        var result = await repo.Rebase.StartAsync("main");
+
+        Assert.AreEqual(RebaseStatus.LocalChangesWouldBeOverwritten, result.Status, result.Message);
+        CollectionAssert.AreEqual(new[] { "s.txt", "staged.txt" }, result.BlockingLocalChanges.ToArray());
+        Assert.IsFalse(repo.Rebase.IsInProgress);
+    }
+
     [TestMethod]
     [Timeout(120_000)]
     public async Task ForcePush_MissingBranchOrRemote_Fails()

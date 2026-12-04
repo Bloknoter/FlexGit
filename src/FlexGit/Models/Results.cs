@@ -166,27 +166,60 @@ namespace FlexGit
         UpToDate,
         FastForwarded,
         Merged,
-        /// <summary>Squash merge: changes are staged but not committed.</summary>
+        /// <summary>
+        /// Squash merge: changes are staged but not committed. The repository reports
+        /// <see cref="RepositoryState.SquashMerging"/> until it is committed or undone.
+        /// </summary>
         Squashed,
+        /// <summary>
+        /// The merge stopped on conflicts. After a squash merge the repository is <see cref="RepositoryState.SquashMerging"/>,
+        /// otherwise <see cref="RepositoryState.Merging"/>.
+        /// </summary>
         Conflicts,
+        /// <summary>
+        /// Uncommitted changes to tracked files block the merge (<see cref="MergeResult.BlockingLocalChanges"/>, plus any
+        /// untracked files in <see cref="MergeResult.BlockingUntrackedFiles"/>). Nothing was changed.
+        /// </summary>
         LocalChangesWouldBeOverwritten,
         CannotFastForward,
         Aborted,
         NoMergeInProgress,
-        Failed
+        Failed,
+        /// <summary>Untracked files are where the merge puts files (<see cref="MergeResult.BlockingUntrackedFiles"/>). Nothing was changed.</summary>
+        UntrackedFilesWouldBeOverwritten
     }
 
-    /// <summary>Result of merge, merge abort and merge continue.</summary>
+    /// <summary>Result of merge, merge abort and merge continue, and of undoing a squash merge.</summary>
     public sealed class MergeResult : GitOperationResult<MergeStatus>
     {
-        internal MergeResult(MergeStatus status, string message, string? headSha, GitError? error)
+        private static readonly string[] s_noPaths = new string[0];
+
+        internal MergeResult(MergeStatus status, string message, string? headSha, GitError? error,
+            IReadOnlyList<string>? blockingUntrackedFiles = null, IReadOnlyList<string>? blockingLocalChanges = null)
             : base(status, message, error)
         {
             HeadSha = headSha;
+            BlockingUntrackedFiles = blockingUntrackedFiles ?? s_noPaths;
+            BlockingLocalChanges = blockingLocalChanges ?? s_noPaths;
         }
 
         /// <summary>HEAD after the operation.</summary>
         public string? HeadSha { get; }
+
+        /// <summary>
+        /// Untracked files (or folders of them) in the way of files the merge writes, for
+        /// <see cref="MergeStatus.UntrackedFilesWouldBeOverwritten"/> and <see cref="MergeStatus.LocalChangesWouldBeOverwritten"/>.
+        /// Sorted; empty otherwise. FlexGit works the list out itself (git only prints it as text), so in rare rename cases git
+        /// may refuse because of a file it doesn't contain.
+        /// </summary>
+        public IReadOnlyList<string> BlockingUntrackedFiles { get; }
+
+        /// <summary>
+        /// Tracked files whose uncommitted changes block the merge: changes to files the merge writes, and, for a merge that
+        /// isn't a fast-forward, every staged change. For an undo of a squash merge, the files changed since the squash.
+        /// Sorted; empty otherwise.
+        /// </summary>
+        public IReadOnlyList<string> BlockingLocalChanges { get; }
 
         public override bool Succeeded =>
             Status == MergeStatus.UpToDate || Status == MergeStatus.FastForwarded || Status == MergeStatus.Merged ||
@@ -356,22 +389,42 @@ namespace FlexGit
         Completed,
         UpToDate,
         Conflicts,
+        /// <summary>
+        /// Uncommitted changes to tracked files (<see cref="RebaseResult.BlockingLocalChanges"/>, all of them: a rebase needs a
+        /// clean index and working tree unless it auto-stashes), plus any untracked files in the way. Nothing was changed.
+        /// </summary>
         LocalChangesWouldBeOverwritten,
         Aborted,
         NoRebaseInProgress,
-        Failed
+        Failed,
+        /// <summary>Untracked files are where the rebase's new base has files (<see cref="RebaseResult.BlockingUntrackedFiles"/>). The rebase didn't start.</summary>
+        UntrackedFilesWouldBeOverwritten
     }
 
     /// <summary>Result of rebase start/continue/skip/abort.</summary>
     public sealed class RebaseResult : GitOperationResult<RebaseStatus>
     {
-        internal RebaseResult(RebaseStatus status, string message, string? headSha, GitError? error)
+        private static readonly string[] s_noPaths = new string[0];
+
+        internal RebaseResult(RebaseStatus status, string message, string? headSha, GitError? error,
+            IReadOnlyList<string>? blockingUntrackedFiles = null, IReadOnlyList<string>? blockingLocalChanges = null)
             : base(status, message, error)
         {
             HeadSha = headSha;
+            BlockingUntrackedFiles = blockingUntrackedFiles ?? s_noPaths;
+            BlockingLocalChanges = blockingLocalChanges ?? s_noPaths;
         }
 
         public string? HeadSha { get; }
+
+        /// <summary>
+        /// When the rebase refused to start: untracked files (or folders of them) in the way of the new base's files. Sorted;
+        /// empty otherwise. Worked out by FlexGit, as for <see cref="MergeResult.BlockingUntrackedFiles"/>.
+        /// </summary>
+        public IReadOnlyList<string> BlockingUntrackedFiles { get; }
+
+        /// <summary>When the rebase refused to start: the tracked files with uncommitted changes. Sorted; empty otherwise.</summary>
+        public IReadOnlyList<string> BlockingLocalChanges { get; }
 
         public override bool Succeeded =>
             Status == RebaseStatus.Completed || Status == RebaseStatus.UpToDate || Status == RebaseStatus.Aborted;

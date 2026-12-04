@@ -98,7 +98,7 @@ namespace FlexGit
                         return UntrackedClash(entry, clashes);
                 }
 
-                var blocking = Overlapping(status.Untracked.Select(e => e.Path), addedByCheckout);
+                var blocking = PathSets.Overlapping(status.Untracked.Select(e => e.Path), addedByCheckout);
                 if (blocking.Count > 0)
                     return new StashResult(StashStatus.LocalChangesWouldBeOverwritten,
                         "Untracked files would be overwritten by checking out the stash's base commit.", null, entry, blocking);
@@ -166,7 +166,7 @@ namespace FlexGit
                     .Where(e => e.IsUntracked || (!e.IsIgnored && !e.IsConflicted && e.WorkTreeStatus != FileStatus.Unmodified))
                     .Select(e => e.Path), StringComparer.Ordinal);
                 var tracked = paths.Tracked.Select(e => e.Path).ToList();
-                var overlap = Overlapping(localChanges, tracked);
+                var overlap = PathSets.Overlapping(localChanges, tracked);
                 if (overlap.Count > 0 && !options.MergeWithLocalChanges)
                     return new StashResult(StashStatus.LocalChangesWouldBeOverwritten,
                         "Your local changes to these files would be overwritten. Commit, stash or discard them, or merge the stash into them.",
@@ -287,27 +287,6 @@ namespace FlexGit
             var reset = Context.Request("reset", "--quiet", tree);
             GitContext.AddPathspecsViaStdin(reset, repositoryPaths);
             await Context.RunCheckedAsync(reset, cancellationToken).ConfigureAwait(false);
-        }
-
-        /// <summary>
-        /// The local paths that collide with <paramref name="others"/>: the same path, or one is a folder of the other
-        /// (a local file "a" blocks "a/b" and the other way round).
-        /// </summary>
-        private static List<string> Overlapping(IEnumerable<string> localPaths, IEnumerable<string> others)
-        {
-            var otherPaths = new HashSet<string>(others, StringComparer.Ordinal);
-            var otherFolders = new HashSet<string>(otherPaths.SelectMany(ParentFolders), StringComparer.Ordinal);
-            return localPaths
-                .Where(p => otherPaths.Contains(p) || otherFolders.Contains(p) || ParentFolders(p).Any(otherPaths.Contains))
-                .Distinct(StringComparer.Ordinal)
-                .OrderBy(p => p, StringComparer.Ordinal)
-                .ToList();
-        }
-
-        private static IEnumerable<string> ParentFolders(string path)
-        {
-            for (var slash = path.LastIndexOf('/'); slash > 0; slash = path.LastIndexOf('/', slash - 1))
-                yield return path.Substring(0, slash);
         }
 
         private static StashResult UntrackedClash(StashEntry entry, List<string> clashes) =>

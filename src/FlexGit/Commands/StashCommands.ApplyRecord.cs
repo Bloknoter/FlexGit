@@ -360,7 +360,7 @@ namespace FlexGit
                                 blocking.Add(repositoryPath);
                         }
                     }
-                    foreach (var folder in ParentFolders(path))
+                    foreach (var folder in PathSets.ParentFolders(path))
                     {
                         if (File.Exists(_repository.GetFullPath(folder)) && !touchedSet.Contains(folder))
                             blocking.Add(folder);

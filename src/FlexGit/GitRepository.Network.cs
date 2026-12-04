@@ -219,14 +219,34 @@ namespace FlexGit
                 if (await HasConflictsAsync(cancellationToken).ConfigureAwait(false))
                     return new MergeResult(MergeStatus.Conflicts, "The merge produced conflicts. Resolve them, then continue.", after, error);
 
-                var status = error.Kind switch
-                {
-                    GitErrorKind.LocalChangesWouldBeOverwritten => MergeStatus.LocalChangesWouldBeOverwritten,
-                    GitErrorKind.CannotFastForward => MergeStatus.CannotFastForward,
-                    _ => MergeStatus.Failed
-                };
+                if (error.Kind == GitErrorKind.LocalChangesWouldBeOverwritten)
+                    return await BlockedMergeAsync(revision, options, before, after, error, cancellationToken).ConfigureAwait(false);
+                var status = error.Kind == GitErrorKind.CannotFastForward ? MergeStatus.CannotFastForward : MergeStatus.Failed;
                 return new MergeResult(status, error.Message, after, error);
             }
+        }
+
+        /// <summary>The result of a merge git refused because files would be overwritten, with the blocking paths. Caller holds the lock.</summary>
+        private async Task<MergeResult> BlockedMergeAsync(string revision, MergeOptions options, string? before, string? after, GitError error,
+            CancellationToken cancellationToken)
+        {
+            var untracked = new List<string>();
+            var local = new List<string>();
+            var revisionSha = await Context.TryRevParseAsync(revision, cancellationToken).ConfigureAwait(false);
+            if (revisionSha != null)
+            {
+                var fastForward = options.FastForward != FastForwardMode.Never &&
+                                  (before == null || await IsAncestorAsync(before, revisionSha, cancellationToken).ConfigureAwait(false));
+                (untracked, local) = await BlockingPathFinder.ForMergeAsync(Context, before, revisionSha, fastForward, cancellationToken).ConfigureAwait(false);
+            }
+
+            var status = local.Count > 0 ? MergeStatus.LocalChangesWouldBeOverwritten
+                : untracked.Count > 0 || GitErrorClassifier.MentionsUntrackedFiles(error) ? MergeStatus.UntrackedFilesWouldBeOverwritten
+                : MergeStatus.LocalChangesWouldBeOverwritten;
+            var message = status == MergeStatus.UntrackedFilesWouldBeOverwritten
+                ? "Untracked files are in the way of the merge. Move or delete them first."
+                : "Your local changes would be overwritten by the merge. Commit, stash or discard them first.";
+            return new MergeResult(status, message, after, error, untracked, local);
         }
 
         /// <summary>Aborts a merge in progress and restores the pre-merge state.</summary>
