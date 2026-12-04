@@ -176,6 +176,151 @@ public class BranchControlTests
 
     [TestMethod]
     [Timeout(120_000)]
+    public async Task Count_RangesRevisionsPathsFirstParentAndUnbornHead()
+    {
+        using var sandbox = GitSandbox.Create();
+        var repo = await sandbox.InitRepositoryAsync("repo");
+        Assert.AreEqual(0, await repo.History.CountAsync());
+
+        await sandbox.CommitFileAsync(repo, "a.txt", "1", "A1");
+        await sandbox.CommitFileAsync(repo, "b.txt", "1", "B1");
+        await sandbox.GitAsync(repo.WorkingDirectory, "switch", "--quiet", "-c", "feature");
+        await sandbox.CommitFileAsync(repo, "dir [1]/c.txt", "1", "C1");
+        await sandbox.CommitFileAsync(repo, "a.txt", "2", "A2");
+        await sandbox.GitAsync(repo.WorkingDirectory, "switch", "--quiet", "main");
+        await sandbox.CommitFileAsync(repo, "m.txt", "1", "M1");
+        await sandbox.GitAsync(repo.WorkingDirectory, "merge", "--quiet", "--no-ff", "-m", "Merge feature", "feature");
+
+        Assert.AreEqual(6, await repo.History.CountAsync());
+        Assert.AreEqual(4, await repo.History.CountAsync(new LogQuery { FirstParentOnly = true }));
+        Assert.AreEqual(4, await repo.History.CountAsync(new LogQuery { Revision = "feature" }));
+        Assert.AreEqual(2, await repo.History.CountAsync(new LogQuery { Revision = "feature..main" }));
+        Assert.AreEqual(0, await repo.History.CountAsync(new LogQuery { Revision = "main..feature" }));
+        Assert.AreEqual(2, await repo.History.CountAsync(new LogQuery { Path = "a.txt" }));
+        Assert.AreEqual(1, await repo.History.CountAsync(new LogQuery { Path = "dir [1]/c.txt" }));
+        Assert.AreEqual(6, await repo.History.CountAsync(new LogQuery { MaxCount = 1, Skip = 3 }), "paging doesn't limit a count");
+
+        // FlexGit's internal refs don't count with AllRefs.
+        var tree = (await sandbox.GitAsync(repo.WorkingDirectory, "rev-parse", "HEAD^{tree}")).Trim();
+        var hidden = (await sandbox.GitAsync(repo.WorkingDirectory, "commit-tree", "-m", "hidden", tree)).Trim();
+        await sandbox.GitAsync(repo.WorkingDirectory, "update-ref", "refs/flexgit/test", hidden);
+        Assert.AreEqual(6, await repo.History.CountAsync(new LogQuery { AllRefs = true }));
+
+        var error = await Assert.ThrowsExceptionAsync<GitCommandException>(() => repo.History.CountAsync(new LogQuery { Revision = "nope" }));
+        Assert.AreEqual(GitErrorKind.NotFound, error.Kind);
+    }
+
+    /// <summary>Alice on main with a local "feature" of three commits (f1, f2, f3, oldest first).</summary>
+    private static async Task<(GitSandbox Sandbox, string Remote, GitRepository Alice, string[] Feature)> CreateFeatureOfThreeAsync()
+    {
+        var (sandbox, remote, alice) = await CreateRemoteAsync();
+        await alice.Branches.SwitchAsync("feature", new SwitchOptions { Create = true });
+        var f1 = await sandbox.CommitFileAsync(alice, "f1.txt", "1", "F1");
+        var f2 = await sandbox.CommitFileAsync(alice, "f2.txt", "2", "F2");
+        var f3 = await sandbox.CommitFileAsync(alice, "f3.txt", "3", "F3");
+        await alice.Branches.SwitchAsync("main");
+        return (sandbox, remote, alice, new[] { f1, f2, f3 });
+    }
+
+    [TestMethod]
+    [Timeout(120_000)]
+    public async Task OnlyOn_LocalBranch_ListsNewestFirstWithLimitAndTotal()
+    {
+        var (sandbox, _, alice, f) = await CreateFeatureOfThreeAsync();
+        using var _ = sandbox;
+
+        var all = await alice.Branches.ListCommitsOnlyOnAsync("feature");
+        Assert.AreEqual(3, all.TotalCount);
+        CollectionAssert.AreEqual(new[] { f[2], f[1], f[0] }, all.Commits.Select(c => c.Sha).ToArray());
+        Assert.IsFalse(all.HasMore);
+
+        var limited = await alice.Branches.ListCommitsOnlyOnAsync("refs/heads/feature", 1);
+        Assert.AreEqual(3, limited.TotalCount);
+        Assert.AreEqual(f[2], limited.Commits.Single().Sha);
+        Assert.IsTrue(limited.HasMore);
+
+        var countOnly = await alice.Branches.ListCommitsOnlyOnAsync("feature", 0);
+        Assert.AreEqual(3, countOnly.TotalCount);
+        Assert.AreEqual(0, countOnly.Commits.Count);
+
+        await Assert.ThrowsExceptionAsync<ArgumentOutOfRangeException>(() => alice.Branches.ListCommitsOnlyOnAsync("feature", -1));
+        var error = await Assert.ThrowsExceptionAsync<GitCommandException>(() => alice.Branches.ListCommitsOnlyOnAsync("nope"));
+        Assert.AreEqual(GitErrorKind.NotFound, error.Kind);
+    }
+
+    [TestMethod]
+    [Timeout(120_000)]
+    public async Task OnlyOn_TagsAndRemoteTrackingBranchesKeepCommits_InternalRefsDoNot()
+    {
+        var (sandbox, _, alice, f) = await CreateFeatureOfThreeAsync();
+        using var _ = sandbox;
+
+        await sandbox.GitAsync(alice.WorkingDirectory, "tag", "-a", "-m", "Tag", "v1", f[0]);
+        await sandbox.GitAsync(alice.WorkingDirectory, "push", "--quiet", "origin", f[1] + ":refs/heads/shared");
+        foreach (var hiddenRef in new[] { "refs/flexgit/test", "refs/original/refs/heads/feature", "refs/stash", "refs/notes/x" })
+            await sandbox.GitAsync(alice.WorkingDirectory, "update-ref", hiddenRef, f[2]);
+
+        var only = await alice.Branches.ListCommitsOnlyOnAsync("feature");
+        Assert.AreEqual(1, only.TotalCount);
+        Assert.AreEqual(f[2], only.Commits.Single().Sha);
+
+        await sandbox.GitAsync(alice.WorkingDirectory, "merge", "--quiet", "--ff-only", "feature");
+        Assert.AreEqual(0, (await alice.Branches.ListCommitsOnlyOnAsync("feature")).TotalCount);
+    }
+
+    [TestMethod]
+    [Timeout(120_000)]
+    public async Task OnlyOn_HeadCountsWhenItPointsElsewhere_SymbolicRefsDoNot()
+    {
+        var (sandbox, _, alice, f) = await CreateFeatureOfThreeAsync();
+        using var _ = sandbox;
+
+        // The current branch keeps its own commits: HEAD on it is the same ref.
+        await alice.Branches.SwitchAsync("feature");
+        Assert.AreEqual(3, (await alice.Branches.ListCommitsOnlyOnAsync("feature")).TotalCount);
+
+        // A detached HEAD at the tip keeps all of them.
+        await sandbox.GitAsync(alice.WorkingDirectory, "switch", "--quiet", "--detach", "feature");
+        Assert.AreEqual(0, (await alice.Branches.ListCommitsOnlyOnAsync("feature")).TotalCount);
+        await sandbox.GitAsync(alice.WorkingDirectory, "switch", "--quiet", "main");
+
+        // origin/main has a commit local main dropped; origin/HEAD points to origin/main but isn't another ref.
+        var pushed = await sandbox.CommitFileAsync(alice, "m2.txt", "2", "M2");
+        await sandbox.GitAsync(alice.WorkingDirectory, "push", "--quiet", "origin", "main");
+        await sandbox.GitAsync(alice.WorkingDirectory, "reset", "--quiet", "--hard", "HEAD~1");
+        await sandbox.GitAsync(alice.WorkingDirectory, "remote", "set-head", "origin", "main");
+        var remoteOnly = await alice.Branches.ListCommitsOnlyOnAsync("origin/main");
+        Assert.AreEqual(1, remoteOnly.TotalCount);
+        Assert.AreEqual(pushed, remoteOnly.Commits.Single().Sha);
+        Assert.AreEqual(1, (await alice.Branches.ListCommitsOnlyOnAsync("refs/remotes/origin/main")).TotalCount);
+        Assert.AreEqual(1, (await alice.Branches.ListCommitsOnlyOnAsync("origin/HEAD")).TotalCount, "a symbolic ref means its target");
+    }
+
+    [TestMethod]
+    [Timeout(120_000)]
+    public async Task OnlyOn_ThousandsOfRefs_UsesStdin()
+    {
+        var (sandbox, _, alice, f) = await CreateFeatureOfThreeAsync();
+        using var _ = sandbox;
+        var main = (await sandbox.GitAsync(alice.WorkingDirectory, "rev-parse", "main")).Trim();
+        var commands = new System.Text.StringBuilder();
+        for (var i = 0; i < 3000; i++)
+            commands.Append($"create refs/tags/release/very-long-tag-name-to-fill-the-command-line-{i:D5} {main}\n");
+        var runner = await sandbox.GetRunnerAsync();
+        var created = await runner.RunAsync(new GitRunRequest("update-ref", "--stdin")
+        {
+            WorkingDirectory = alice.WorkingDirectory,
+            StandardInput = System.Text.Encoding.UTF8.GetBytes(commands.ToString())
+        }, CancellationToken.None);
+        Assert.IsTrue(created.Succeeded, created.StandardError);
+
+        var only = await alice.Branches.ListCommitsOnlyOnAsync("feature", 2);
+        Assert.AreEqual(3, only.TotalCount);
+        CollectionAssert.AreEqual(new[] { f[2], f[1] }, only.Commits.Select(c => c.Sha).ToArray());
+    }
+
+    [TestMethod]
+    [Timeout(120_000)]
     public async Task ForcePush_MissingBranchOrRemote_Fails()
     {
         var (sandbox, _, alice) = await CreatePublishedFeatureAsync();

@@ -74,6 +74,40 @@ namespace FlexGit
             return LogParser.Parse(result.StandardOutput);
         }
 
+        /// <summary>
+        /// Counts the commits <paramref name="query"/> selects (<c>git rev-list --count</c>) without listing them: a revision or
+        /// a range such as "main..feature", <see cref="LogQuery.AllRefs"/>, <see cref="LogQuery.Path"/> and
+        /// <see cref="LogQuery.FirstParentOnly"/> apply; <see cref="LogQuery.Skip"/> and <see cref="LogQuery.MaxCount"/> don't.
+        /// A branch without commits counts 0.
+        /// </summary>
+        /// <exception cref="GitCommandException">The revision doesn't exist (<see cref="GitErrorKind.NotFound"/>).</exception>
+        public async Task<int> CountAsync(LogQuery? query = null, CancellationToken cancellationToken = default)
+        {
+            query ??= new LogQuery();
+            var request = Context.Request("rev-list", "--count");
+            request.ReadOnly = true;
+            request.AddIf(query.FirstParentOnly, "--first-parent");
+            if (query.AllRefs)
+                request.Add("--exclude=refs/flexgit/*").Add("--all");
+            else
+                request.Add("--end-of-options").Add(query.Revision != null ? GitArguments.EnsureSafeRef(query.Revision, nameof(query.Revision)) : "HEAD");
+            request.Add("--");
+            if (query.Path != null)
+                request.Add(GitArguments.LiteralPathspec(Context.ToRepositoryPath(query.Path)));
+
+            using (await Context.LockAsync(cancellationToken).ConfigureAwait(false))
+            {
+                var result = await Context.RunAsync(request, cancellationToken).ConfigureAwait(false);
+                if (!result.Succeeded)
+                {
+                    if (query.Revision == null && !query.AllRefs && await Context.TryRevParseAsync("HEAD", cancellationToken).ConfigureAwait(false) == null)
+                        return 0;
+                    throw new GitCommandException(result.ToError());
+                }
+                return int.Parse(result.StandardOutput.Trim(), NumberStyles.None, CultureInfo.InvariantCulture);
+            }
+        }
+
         /// <summary>Returns a single commit, or null when the revision doesn't exist.</summary>
         public async Task<CommitInfo?> GetCommitAsync(string revision, CancellationToken cancellationToken = default)
         {
