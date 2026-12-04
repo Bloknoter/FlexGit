@@ -73,8 +73,8 @@ if (push.Status == PushStatus.Rejected) { /* someone pushed first: pull, then pu
 | `repo.Branches` | `ListAsync`, `GetCurrentAsync`, `GetCurrentNameAsync`, `ExistsAsync`, `CreateAsync`, `DeleteAsync`, `RenameAsync`, `SwitchAsync`, `DetachAsync`, `SetUpstreamAsync`, `UnsetUpstreamAsync`, `DeleteRemoteAsync` |
 | `repo.Remotes` | `ListAsync`, `GetAsync`, `AddAsync`, `SetUrlAsync`, `AddOrUpdateAsync`, `RemoveAsync`, `RenameAsync` |
 | `repo.Tags` | `ListAsync`, `ExistsAsync`, `CreateAsync`, `DeleteAsync`, `PushAsync`, `PushAllAsync`, `DeleteRemoteAsync` |
-| `repo.History` | `GetLogAsync`, `GetCommitAsync`, `ReadFileAsync` |
-| `repo.Diff` | `GetWorkingTreeDiffAsync`, `GetStashFileDiffAsync` |
+| `repo.History` | `GetLogAsync`, `GetCommitAsync`, `GetCommitFilesAsync`, `ReadFileAsync` |
+| `repo.Diff` | `GetWorkingTreeDiffAsync`, `GetStashFileDiffAsync`, `GetCommitFileDiffAsync` |
 | `repo.Stash` | `PushAsync`, `ListAsync`, `GetFilesAsync`, `ApplyAsync`, `PopAsync`, `BranchAsync`, `RenameAsync`, `DropAsync`, `ClearAsync`, `GetApplyInProgressAsync`, `FinishApplyAsync`, `UndoApplyAsync` |
 | `repo.Conflicts` | `ListAsync`, `GetOverviewAsync`, `GetFileAsync`, `ResolveAsync`, `RestoreConflictAsync`, `TakeOursAsync`, `TakeTheirsAsync`, `MarkResolvedAsync`, `MarkAllResolvedAsync`, `HasConflictMarkersAsync` |
 | `repo.Rebase` | `StartAsync`, `ContinueAsync`, `SkipAsync`, `AbortAsync`, `IsInProgress` |
@@ -145,6 +145,30 @@ foreach (var entry in (await repo.GetStatusAsync()).Entries)
 - Untracked files are diffed as every line added. Deleted files show every old line as removed.
 - Pass the rename's old path (`StatusEntry.OriginalPath`) so a staged rename is reported as `Renamed` with only the edited lines. A move that isn't staged is a deletion plus an untracked file, as in git.
 - Git LFS files have no hunks, because git only compares LFS pointers. `OldSize` and `NewSize` are the sizes of the real content.
+
+### History
+
+```csharp
+var tips = (await repo.Branches.ListAsync()).Select(b => b.CanonicalName)
+    .Concat((await repo.Tags.ListAsync()).Select(t => t.CanonicalName)).ToList();
+var log = await repo.History.GetLogAsync(new LogQuery { Revisions = tips, Order = LogOrder.Topological, MaxCount = 500 });
+foreach (var commit in log)
+    Console.WriteLine($"{commit.Sha} {string.Join(",", commit.ParentShas)}");   // enough to draw a graph
+
+foreach (var file in await repo.History.GetCommitFilesAsync(log[0].Sha))      // file.Path, file.OriginalPath, file.Change
+{
+    var diff = await repo.Diff.GetCommitFileDiffAsync(log[0].Sha, file.Path, originalPath: file.OriginalPath);
+}
+
+foreach (var tag in await repo.Tags.ListAsync())
+    Console.WriteLine($"{tag.Name} -> {tag.TargetSha} ({tag.TargetType})");   // Commit, Tree, Blob or Tag
+```
+
+- `LogQuery.Revisions` lists the tips to walk from (shas, branches, tags, ...). Git gets them on stdin, so any number is fine. Each is checked like other refs. It overrides `Revision` and `AllRefs`, and an empty list returns no commits.
+- `LogQuery.Order`: `Default` (git's order), `Date` (`--date-order`) or `Topological` (`--topo-order`: children before parents, and the commits of a branch stay together).
+- `GetCommitFilesAsync` and `GetCommitFileDiffAsync` compare a commit with its first parent. A root commit is compared with the empty tree, and a merge only with its first parent. The files are sorted by path. An unknown commit gives a `GitCommandException` with `GitErrorKind.NotFound`.
+- `GetCommitFileDiffAsync` returns the same `FileDiff` as the stash and working-tree diffs. A path the commit didn't touch gives `DiffChangeKind.None`. Git LFS files are recognised from the working tree's `.gitattributes`, because git 2.32 can't read attributes from a commit, so a commit that changed those rules may be shown as it was before.
+- `TagInfo.TargetType` is the type of the object an annotated tag points to, one level down: a tag of a tag reports `Tag`, and `TargetSha` is then the inner tag. A lightweight tag reports the type of the object it names.
 
 ### Stashes
 

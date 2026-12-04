@@ -3,6 +3,15 @@
 All notable changes to this library are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the library uses [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- `LogQuery.Revisions`: explicit tips to walk from (shas, branches, tags, ...), sent to `git log --stdin`, so any number works. Each is checked like other refs. It overrides `Revision` and `AllRefs`; an empty list returns no commits.
+- `LogQuery.Order` with `LogOrder` (`Default`, `Date`, `Topological`).
+- `TagInfo.TargetType` with `GitObjectType` (`Commit`, `Tree`, `Blob`, `Tag`): the type of the object an annotated tag points to (one level, so a tag of a tag reports `Tag`).
+- `History.GetCommitFilesAsync(commit)`: the files a commit changes (`CommitFile`: `Path`, `OriginalPath`, `Change`), compared with its first parent (the empty tree for a root commit), sorted by path. An unknown commit gives `GitErrorKind.NotFound`.
+- `Diff.GetCommitFileDiffAsync(commit, path, contextLines, originalPath)`: one file of a commit in the same `FileDiff` form as the stash and working-tree diffs. A path the commit didn't touch gives `DiffChangeKind.None`. Git LFS files are detected from the working tree's `.gitattributes`.
+
 ## [2.3.0] - 2026-12-03
 
 ### Added

@@ -36,7 +36,10 @@ namespace FlexGit
         /// <summary>Commit (or object) the tag points to.</summary>
         public string TargetSha { get; }
 
-        /// <summary>Type of the object <see cref="TargetSha"/> names (for an annotated tag, the peeled object).</summary>
+        /// <summary>
+        /// Type of the object <see cref="TargetSha"/> names. An annotated tag reports the object it points to (one level), so a tag
+        /// that points at another tag reports <see cref="GitObjectType.Tag"/>.
+        /// </summary>
         public GitObjectType TargetType { get; }
 
         /// <summary>Tagger of an annotated tag, otherwise null.</summary>
