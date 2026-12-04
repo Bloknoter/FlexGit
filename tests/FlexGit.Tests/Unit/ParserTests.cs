@@ -103,8 +103,8 @@ public class ParserTests
     public void RefParser_ParsesTags()
     {
         var output =
-            "refs/tags/v1\0v1\0commit\0aaa\0\0\0\0\0commit subject\n" +
-            "refs/tags/v2\0v2\0tag\0tagobj\0bbb\0Jane\0<jane@x.org>\02026-11-14T10:00:00+00:00\0Release 2\n";
+            "refs/tags/v1\0v1\0commit\0aaa\0\0\0\0\0commit subject\0\n" +
+            "refs/tags/v2\0v2\0tag\0tagobj\0bbb\0Jane\0<jane@x.org>\02026-11-14T10:00:00+00:00\0Release 2\0commit\n";
 
         var tags = RefParser.ParseTags(output);
 
@@ -116,6 +116,19 @@ public class ParserTests
         Assert.AreEqual("bbb", tags[1].TargetSha);
         Assert.AreEqual("jane@x.org", tags[1].Tagger!.Email);
         Assert.AreEqual("Release 2", tags[1].Message);
+    }
+
+    [TestMethod]
+    public void ParseTags_TargetType()
+    {
+        var output =
+            "refs/tags/a\0a\0tag\0tagobj\0ccc\0Jane\0<jane@x.org>\0" + "2026-11-14T10:00:00+00:00\0Annotated\0commit\n" +
+            "refs/tags/t\0t\0tree\0ddd\0\0\0\0\0tree subject\0\n";
+
+        var tags = RefParser.ParseTags(output);
+
+        Assert.AreEqual(GitObjectType.Commit, tags[0].TargetType);
+        Assert.AreEqual(GitObjectType.Tree, tags[1].TargetType);
     }
 
     [TestMethod]

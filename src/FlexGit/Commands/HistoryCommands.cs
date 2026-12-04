@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -17,12 +18,15 @@ namespace FlexGit
 
         private GitContext Context => _repository.Context;
 
-        /// <summary>Returns commits newest first (paged with <see cref="LogQuery.Skip"/>/<see cref="LogQuery.MaxCount"/>).</summary>
+        /// <summary>Returns commits newest first, or in <see cref="LogQuery.Order"/> (paged with <see cref="LogQuery.Skip"/>/<see cref="LogQuery.MaxCount"/>).</summary>
         public async Task<IReadOnlyList<CommitInfo>> GetLogAsync(LogQuery? query = null, CancellationToken cancellationToken = default)
         {
             query ??= new LogQuery();
             if (query.MaxCount <= 0)
                 throw new ArgumentOutOfRangeException(nameof(query), "MaxCount must be positive.");
+
+            if (query.Revisions != null && query.Revisions.Count == 0)
+                return new CommitInfo[0];
 
             var request = Context.Request(
                 "log",
@@ -32,7 +36,21 @@ namespace FlexGit
             request.ReadOnly = true;
             request.AddIf(query.FirstParentOnly, "--first-parent");
 
-            if (query.AllRefs)
+            if (query.Order == LogOrder.Date)
+                request.Add("--date-order");
+            else if (query.Order == LogOrder.Topological)
+                request.Add("--topo-order");
+
+            if (query.Revisions != null)
+            {
+                // Tips go through stdin: thousands of them would overflow the command line.
+                var builder = new StringBuilder();
+                foreach (var revision in query.Revisions)
+                    builder.Append(GitArguments.EnsureSafeRef(revision, nameof(query.Revisions))).Append('\n');
+                request.Add("--stdin");
+                request.StandardInput = new UTF8Encoding(false).GetBytes(builder.ToString());
+            }
+            else if (query.AllRefs)
                 request.Add("--exclude=refs/flexgit/*").Add("--all"); // FlexGit's internal undo data (stash apply backups)
             else if (query.Revision != null)
                 request.Add("--end-of-options").Add(GitArguments.EnsureSafeRef(query.Revision, nameof(query.Revision)));
@@ -46,7 +64,7 @@ namespace FlexGit
             if (!result.Succeeded)
             {
                 // A branch without commits has no history: return an empty list instead of failing.
-                if (query.Revision == null && !query.AllRefs &&
+                if (query.Revisions == null && query.Revision == null && !query.AllRefs &&
                     (result.StandardError.IndexOf("does not have any commits yet", StringComparison.OrdinalIgnoreCase) >= 0 ||
                      result.StandardError.IndexOf("bad revision 'HEAD'", StringComparison.OrdinalIgnoreCase) >= 0))
                     return new CommitInfo[0];
