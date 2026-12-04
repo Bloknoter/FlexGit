@@ -52,22 +52,45 @@ namespace FlexGit
         /// <paramref name="tree"/> with <paramref name="paths"/> replaced by their working-tree contents (paths missing on disk
         /// are dropped), built in a temporary index. Only writes objects.
         /// </summary>
-        public async Task<string> OverlayWorktreeAsync(string tree, IReadOnlyList<string> paths, CancellationToken cancellationToken)
+        public Task<string> OverlayWorktreeAsync(string tree, IReadOnlyList<string> paths, CancellationToken cancellationToken) =>
+            BuildTreeAsync(tree, new KeyValuePair<string, string>[0], paths, cancellationToken);
+
+        /// <summary>
+        /// <paramref name="tree"/> with <paramref name="indexStates"/> applied (path to "mode sha 0", or
+        /// <see cref="SquashMergeRecord.Absent"/> to drop it), then <paramref name="worktreePaths"/> replaced by their
+        /// working-tree contents (dropped when missing on disk; never pass a folder), built in a temporary index. Only the
+        /// working-tree paths are read from disk, through clean filters (git-lfs). Only writes objects.
+        /// </summary>
+        public async Task<string> BuildTreeAsync(string tree, IEnumerable<KeyValuePair<string, string>> indexStates, IReadOnlyList<string> worktreePaths,
+            CancellationToken cancellationToken)
         {
-            if (paths.Count == 0)
+            // Removals first, so an entry never meets a file or folder of the same name.
+            var indexInfo = new StringBuilder();
+            var noObject = new string('0', tree.Length);
+            foreach (var pair in indexStates.OrderBy(p => p.Value == SquashMergeRecord.Absent ? 0 : 1).ThenBy(p => p.Key, StringComparer.Ordinal))
+                indexInfo.Append(pair.Value == SquashMergeRecord.Absent ? "0 " + noObject : pair.Value).Append('\t').Append(pair.Key).Append('\0');
+            if (indexInfo.Length == 0 && worktreePaths.Count == 0)
                 return tree;
+
             var result = tree;
             await WithTemporaryIndexAsync(async environment =>
             {
                 await RunWithIndexAsync(environment, cancellationToken, null, "read-tree", tree).ConfigureAwait(false);
-                // update-index takes literal paths (no pathspec magic), runs clean filters and ignores .gitignore;
-                // --remove drops paths that don't exist on disk.
-                await RunWithIndexAsync(environment, cancellationToken, NulTerminated(paths), "update-index", "--add", "--remove", "-z", "--stdin")
-                    .ConfigureAwait(false);
+                if (indexInfo.Length > 0)
+                    await RunWithIndexAsync(environment, cancellationToken, GitArguments.Utf8(indexInfo.ToString()), "update-index", "-z", "--index-info")
+                        .ConfigureAwait(false);
+                // update-index takes literal paths (no pathspec magic), runs clean filters and ignores .gitignore; --remove drops
+                // paths that don't exist on disk, --replace lets a file take the place of a folder and the other way round.
+                if (worktreePaths.Count > 0)
+                    await RunWithIndexAsync(environment, cancellationToken, NulTerminated(worktreePaths), "update-index", "--add", "--remove", "--replace", "-z",
+                        "--stdin").ConfigureAwait(false);
                 result = (await RunWithIndexAsync(environment, cancellationToken, null, "write-tree").ConfigureAwait(false)).StandardOutput.Trim();
             }).ConfigureAwait(false);
             return result;
         }
+
+        /// <summary>A folder (not a link to one) is at this repository path.</summary>
+        public bool IsFolder(string repositoryPath) => Directory.Exists(_repository.GetFullPath(repositoryPath)) && !IsFileOrLink(repositoryPath);
 
         /// <summary>
         /// Writes a commit whose tree holds the given trees as folders (e.g. <c>index/</c> and <c>worktree/</c>) and points this

@@ -17,10 +17,17 @@ namespace FlexGit
         private UndoSupport SquashUndo { get; }
 
         /// <summary>
+        /// Commits git's prepared squash message without the comment lines git adds after conflicts ("# Conflicts:"). The
+        /// squashed commits' messages are indented in it, so none of their lines is taken for a comment.
+        /// </summary>
+        private const string SquashMessageCleanup = "--cleanup=strip";
+
+        /// <summary>
         /// Returns the squash merge whose result isn't committed yet (<see cref="RepositoryState.SquashMerging"/>), or null.
-        /// A squash is pending while git's message file exists, no other operation is in progress, HEAD hasn't moved and some of
-        /// the result remains (an unmerged path, or a change on a path the squash touched). When FlexGit didn't start the squash,
-        /// any staged or unmerged change counts, and <see cref="SquashMergeInfo.CanUndo"/> is false.
+        /// A squash is pending while git's message file exists, no other operation is in progress and some of the result is in
+        /// the index (a path the squash touched is staged or unmerged). When FlexGit didn't start the squash, or HEAD moved since,
+        /// any staged or unmerged path counts, and <see cref="SquashMergeInfo.CanUndo"/> is false. Once FlexGit has seen nothing
+        /// of the squash left (all of it discarded or unstaged), its message file is a leftover and stays ignored.
         /// </summary>
         public async Task<SquashMergeInfo?> GetSquashMergeAsync(CancellationToken cancellationToken = default)
         {
@@ -75,7 +82,7 @@ namespace FlexGit
                 if (!await SquashUndo.ObjectsExistAsync(new[] { record.IndexTree, record.WorktreeTree, record.ResultTree }, cancellationToken).ConfigureAwait(false))
                     return new MergeResult(MergeStatus.Failed, "The undo data of the squash merge is missing.", head, null);
 
-                var changed = await FindChangedSinceSquashAsync(record, cancellationToken).ConfigureAwait(false);
+                var changed = await FindChangedSinceSquashAsync(record, status, cancellationToken).ConfigureAwait(false);
                 if (changed.Count > 0)
                     return new MergeResult(MergeStatus.LocalChangesWouldBeOverwritten,
                         "These files were changed after the squash merge, and undoing it would discard that. Commit, stash or discard those changes first.",
@@ -101,9 +108,10 @@ namespace FlexGit
 
         /// <summary>
         /// The touched paths whose index entry or file is neither the squash result nor what was there before: undoing would
-        /// lose those changes. Sorted. Caller holds the lock.
+        /// lose those changes. Sorted. Reads from disk only the files <paramref name="status"/> (whole repository, untracked
+        /// files listed one by one) shows as changed, unmerged ones, and files the index doesn't have. Caller holds the lock.
         /// </summary>
-        private async Task<List<string>> FindChangedSinceSquashAsync(SquashMergeRecord record, CancellationToken cancellationToken)
+        private async Task<List<string>> FindChangedSinceSquashAsync(SquashMergeRecord record, RepositoryStatus status, CancellationToken cancellationToken)
         {
             var changed = new SortedSet<string>(StringComparer.Ordinal);
 
@@ -115,25 +123,60 @@ namespace FlexGit
                     changed.Add(path);
             }
 
-            // Files: a folder where the squash left a file was made since; the others are compared as trees.
-            var folders = record.Paths.Where(p => Directory.Exists(GetFullPath(p)) && !SquashUndo.IsFileOrLink(p)).ToList();
-            changed.UnionWith(folders);
-            var files = record.Paths.Except(folders, StringComparer.Ordinal).ToList();
-            var current = await SquashUndo.OverlayWorktreeAsync(record.IndexTree, files, cancellationToken).ConfigureAwait(false);
+            // A folder where the squash left a file was made since (one the squash made, replacing a file, is its result).
+            var folders = new HashSet<string>(record.Paths.Where(SquashUndo.IsFolder), StringComparer.Ordinal);
+            var resultFiles = await SquashUndo.ReadTreePathsAsync(record.ResultTree, folders.ToList(), cancellationToken).ConfigureAwait(false);
+            var foldersMadeSince = folders.Where(resultFiles.Contains).ToList();
+            changed.UnionWith(foldersMadeSince);
+
+            // The others are compared as trees: the current index entries, with the files that may differ from them read from disk.
+            var compared = record.Paths.Except(foldersMadeSince, StringComparer.Ordinal).ToList();
+            var inIndexBefore = await SquashUndo.ReadTreePathsAsync(record.IndexTree, compared.Where(p => !index.ContainsKey(p)).ToList(), cancellationToken)
+                .ConfigureAwait(false);
+            var changedOnDisk = new HashSet<string>(
+                status.Entries.Where(e => e.IsConflicted || e.WorkTreeStatus != FileStatus.Unmodified).Select(e => e.Path), StringComparer.Ordinal);
+
+            bool MayDifferFromIndex(string path)
+            {
+                if (folders.Contains(path))
+                    return false; // not a file; its files are paths of their own
+                if (changedOnDisk.Contains(path))
+                    return true;
+                if (index.TryGetValue(path, out var state))
+                {
+                    if (SquashMergeRecord.IsUnmerged(state))
+                        return true; // no single entry stands for the file
+                    if (state != SquashMergeRecord.Absent)
+                        return false; // status shows no change, so the file is its index entry
+                }
+                else if (inIndexBefore.Contains(path))
+                {
+                    return false;
+                }
+                return SquashUndo.IsFileOrLink(path); // not in the index: a file there is ignored, which status doesn't list
+            }
+
+            var read = compared.Where(MayDifferFromIndex).ToList();
+            var current = await SquashUndo.BuildTreeAsync(record.IndexTree,
+                compared.Where(p => index.TryGetValue(p, out var state) && !SquashMergeRecord.IsUnmerged(state))
+                    .Select(p => new KeyValuePair<string, string>(p, index[p])),
+                read, cancellationToken).ConfigureAwait(false);
+
             var notResult = await BlockingPathFinder.ReadChangedPathsAsync(Context, record.ResultTree, current, cancellationToken).ConfigureAwait(false);
             var notBefore = new HashSet<string>(
                 await BlockingPathFinder.ReadChangedPathsAsync(Context, record.WorktreeTree, current, cancellationToken).ConfigureAwait(false), StringComparer.Ordinal);
-            changed.UnionWith(files.Intersect(notResult, StringComparer.Ordinal).Where(notBefore.Contains));
+            changed.UnionWith(compared.Intersect(notResult, StringComparer.Ordinal).Where(notBefore.Contains));
             return changed.ToList();
         }
 
         /// <summary>
         /// Index states (<see cref="SquashMergeRecord.IndexStates"/>) of the paths whose index entries differ from
-        /// <paramref name="tree"/>, unmerged ones with their stages. Caller holds the lock.
+        /// <paramref name="tree"/>, unmerged ones with their stages. Intent-to-add entries (<c>git add -N</c>) aren't listed:
+        /// <c>write-tree</c> leaves them out of the tree, but they aren't changes the squash made. Caller holds the lock.
         /// </summary>
         private async Task<Dictionary<string, string>> ReadIndexStatesAsync(string tree, CancellationToken cancellationToken)
         {
-            var diff = Context.Request("diff-index", "--cached", "--raw", "-z", "--no-renames", tree, "--");
+            var diff = Context.Request("diff-index", "--cached", "--raw", "-z", "--no-renames", "--ita-invisible-in-index", tree, "--");
             diff.ReadOnly = true;
             var diffOutput = (await Context.RunCheckedAsync(diff, cancellationToken).ConfigureAwait(false)).StandardOutput;
             var unmergedOutput = string.Empty;
@@ -144,6 +187,23 @@ namespace FlexGit
                 unmergedOutput = (await Context.RunCheckedAsync(unmerged, cancellationToken).ConfigureAwait(false)).StandardOutput;
             }
             return SquashMergeRecord.IndexStates(diffOutput, unmergedOutput);
+        }
+
+        /// <summary>
+        /// The whole repository's status with untracked files listed one by one, or null (logged) when git can't read it; the
+        /// squash merge then runs without undo data. Caller holds the lock.
+        /// </summary>
+        private async Task<RepositoryStatus?> TryReadStatusAsync(CancellationToken cancellationToken)
+        {
+            try
+            {
+                return await Context.ReadStatusAsync(new StatusOptions { UntrackedFiles = UntrackedFilesMode.All }, cancellationToken).ConfigureAwait(false);
+            }
+            catch (GitCommandException e)
+            {
+                Context.Options.Log(GitLogLevel.Warning, "Could not read the status before the squash merge; it can't be undone: " + e.Message);
+                return null;
+            }
         }
 
         /// <summary>The state before a squash merge: what its undo needs to restore.</summary>
@@ -169,7 +229,8 @@ namespace FlexGit
         /// (logged) when there's nothing to undo against or the snapshot fails; the merge then runs without undo data. Only
         /// writes objects. Caller holds the lock.
         /// </summary>
-        private async Task<SquashSnapshot?> TrySnapshotForSquashAsync(string? head, string revision, CancellationToken cancellationToken)
+        /// <param name="status">The whole repository's status, untracked files listed one by one.</param>
+        private async Task<SquashSnapshot?> TrySnapshotForSquashAsync(string? head, string revision, RepositoryStatus status, CancellationToken cancellationToken)
         {
             if (head == null)
                 return null;
@@ -178,7 +239,6 @@ namespace FlexGit
                 var revisionSha = await Context.TryRevParseAsync(revision, cancellationToken).ConfigureAwait(false);
                 if (revisionSha == null)
                     return null;
-                var status = await Context.ReadStatusAsync(new StatusOptions { UntrackedFiles = UntrackedFilesMode.All }, cancellationToken).ConfigureAwait(false);
                 if (status.HasConflicts)
                     return null;
 
@@ -207,6 +267,7 @@ namespace FlexGit
         private async Task RecordSquashAsync(SquashSnapshot? snapshot, string revision)
         {
             var none = CancellationToken.None;
+            SquashMergeDetector.ForgetStale(GitDirectory);
             if (snapshot == null || !await TryWriteSquashRecordAsync(snapshot, revision, none).ConfigureAwait(false))
                 await ClearSquashRecordAsync(none).ConfigureAwait(false);
         }
@@ -218,8 +279,11 @@ namespace FlexGit
                 var resultIndex = await ReadIndexStatesAsync(snapshot.IndexTree, cancellationToken).ConfigureAwait(false);
                 if (resultIndex.Count == 0)
                     return false;
-                var touched = resultIndex.Keys.OrderBy(p => p, StringComparer.Ordinal).ToList();
-                var resultTree = await SquashUndo.OverlayWorktreeAsync(snapshot.IndexTree, touched, cancellationToken).ConfigureAwait(false);
+                // git just wrote the files of the merged paths from their index entries; only conflicted files are read.
+                var conflicted = resultIndex.Where(p => SquashMergeRecord.IsUnmerged(p.Value) && !SquashUndo.IsFolder(p.Key))
+                    .Select(p => p.Key).OrderBy(p => p, StringComparer.Ordinal).ToList();
+                var resultTree = await SquashUndo.BuildTreeAsync(snapshot.IndexTree, resultIndex.Where(p => !SquashMergeRecord.IsUnmerged(p.Value)),
+                    conflicted, cancellationToken).ConfigureAwait(false);
                 var backup = await SquashUndo.WriteBackupCommitAsync(
                     new[] { ("index", snapshot.IndexTree), ("worktree", snapshot.WorktreeTree), ("result", resultTree) },
                     "FlexGit squash merge backup (undo data)", cancellationToken).ConfigureAwait(false);
@@ -257,7 +321,7 @@ namespace FlexGit
         {
             if (status.HasConflicts)
                 return new MergeResult(MergeStatus.Conflicts, "Resolve all conflicts before continuing.", status.HeadSha, null);
-            var result = await Context.RunAsync(Context.Request("commit", "--no-edit"), cancellationToken).ConfigureAwait(false);
+            var result = await Context.RunAsync(Context.Request("commit", "--no-edit", SquashMessageCleanup), cancellationToken).ConfigureAwait(false);
             var head = await Context.TryRevParseAsync("HEAD", cancellationToken).ConfigureAwait(false);
             if (!result.Succeeded)
             {

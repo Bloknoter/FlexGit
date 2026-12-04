@@ -1,6 +1,7 @@
 #nullable enable
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -128,6 +129,9 @@ namespace FlexGit
         /// <summary>The state of a path that isn't in the index.</summary>
         public const string Absent = "-";
 
+        /// <summary>An index state with conflict stages (neither "mode sha 0" nor <see cref="Absent"/>).</summary>
+        public static bool IsUnmerged(string state) => state != Absent && !state.EndsWith(" 0", StringComparison.Ordinal);
+
         /// <summary>
         /// The index states of the paths that differ from the tree <c>diff-index --cached --raw -z --no-renames</c> compared
         /// with: <see cref="Absent"/>, "mode sha 0", or for an unmerged path its stages from <paramref name="unmergedOutput"/>
@@ -213,30 +217,72 @@ namespace FlexGit
         }
 
         /// <summary>
-        /// A squash merge is pending: no other operation is in progress (<paramref name="state"/> from the git directory),
-        /// SQUASH_MSG exists, and some of the result remains. With FlexGit's record for this HEAD that means an unmerged path
-        /// or a change on a path the squash touched; without one, any staged or unmerged change.
+        /// Some of a squash merge's result is in the index (<paramref name="status"/> of the whole repository): with FlexGit's
+        /// record for this HEAD, a path the squash touched is staged or unmerged; without one, any path is. Changes only in
+        /// the working tree don't count: unstaging a squash's result ends it, as <c>git reset</c> does.
         /// </summary>
-        /// <param name="status">A status of the whole repository.</param>
-        public static bool IsPending(string gitDirectory, RepositoryState state, RepositoryStatus status, SquashMergeRecord? record)
+        public static bool HasSquashChanges(RepositoryStatus status, SquashMergeRecord? record)
         {
-            if (state != RepositoryState.None || !File.Exists(MessagePath(gitDirectory)))
-                return false;
-            if (status.HasConflicts)
-                return true;
+            var changes = status.Entries.Where(e => e.IsStaged || e.IsConflicted);
             if (record == null)
-                return status.Entries.Any(e => e.IsStaged);
+                return changes.Any();
             var touched = new HashSet<string>(record.Paths, StringComparer.Ordinal);
-            return status.Entries.Any(e => !e.IsIgnored && Touches(touched, record.Paths, e));
+            return changes.Any(e => touched.Contains(e.Path) || (e.OriginalPath != null && touched.Contains(e.OriginalPath)));
         }
 
-        private static bool Touches(HashSet<string> touched, IReadOnlyList<string> paths, StatusEntry entry)
+        /// <summary>Where FlexGit notes the SQUASH_MSG it saw with nothing of its squash left (a leftover).</summary>
+        public static string StaleMessagePath(string gitDirectory) => Path.Combine(gitDirectory, "flexgit", "stale-squash-message");
+
+        /// <summary>Size and modification time of SQUASH_MSG (a new squash merge rewrites it), or null when there is none.</summary>
+        public static string? MessageIdentity(string gitDirectory)
         {
-            if (touched.Contains(entry.Path) || (entry.OriginalPath != null && touched.Contains(entry.OriginalPath)))
-                return true;
-            // An untracked folder (listed as "dir/") holding a touched path.
-            return entry.IsUntracked && entry.Path.EndsWith("/", StringComparison.Ordinal) &&
-                   paths.Any(p => p.StartsWith(entry.Path, StringComparison.Ordinal));
+            try
+            {
+                var file = new FileInfo(MessagePath(gitDirectory));
+                return file.Exists
+                    ? file.Length.ToString(CultureInfo.InvariantCulture) + " " + file.LastWriteTimeUtc.Ticks.ToString(CultureInfo.InvariantCulture)
+                    : null;
+            }
+            catch (Exception e) when (e is IOException || e is UnauthorizedAccessException)
+            {
+                return null;
+            }
         }
+
+        /// <summary>The SQUASH_MSG with this identity was noted as a leftover.</summary>
+        public static bool IsStale(string gitDirectory, string messageIdentity)
+        {
+            try
+            {
+                var path = StaleMessagePath(gitDirectory);
+                return File.Exists(path) && File.ReadAllText(path) == messageIdentity;
+            }
+            catch (Exception e) when (e is IOException || e is UnauthorizedAccessException)
+            {
+                return false;
+            }
+        }
+
+        /// <summary>Notes the SQUASH_MSG with this identity as a leftover (best effort).</summary>
+        public static void MarkStale(string gitDirectory, string messageIdentity)
+        {
+            var path = StaleMessagePath(gitDirectory);
+            var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                File.WriteAllText(temporary, messageIdentity);
+                if (File.Exists(path))
+                    File.Delete(path);
+                File.Move(temporary, path);
+            }
+            catch (Exception e) when (e is IOException || e is UnauthorizedAccessException)
+            {
+                UndoSupport.TryDeleteFile(temporary);
+            }
+        }
+
+        /// <summary>Drops the leftover note (no SQUASH_MSG, or a new squash merge).</summary>
+        public static void ForgetStale(string gitDirectory) => UndoSupport.TryDeleteFile(StaleMessagePath(gitDirectory));
     }
 }

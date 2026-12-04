@@ -303,8 +303,244 @@ public class SquashMergeTests
         Assert.AreEqual(head, (await sandbox.GitAsync(repo.WorkingDirectory, "rev-parse", "HEAD^")).Trim());
         Assert.AreEqual(1, (await sandbox.GitAsync(repo.WorkingDirectory, "log", "-1", "--format=%P")).Trim().Split(' ').Length, "a squash commit has one parent");
         Assert.AreEqual("Squashed commit of the following:", (await sandbox.GitAsync(repo.WorkingDirectory, "log", "-1", "--format=%s")).Trim());
+        StringAssert.DoesNotMatch(await sandbox.GitAsync(repo.WorkingDirectory, "log", "-1", "--format=%B"), new System.Text.RegularExpressions.Regex("Conflicts"),
+            "git's conflict hint is a comment, not part of the message");
         Assert.AreEqual(RepositoryState.None, (await repo.GetStatusAsync()).State);
         Assert.IsNull(await repo.GetSquashMergeAsync());
         Assert.AreEqual("", await BackupRefsAsync(sandbox, repo));
+    }
+
+    [TestMethod]
+    [Timeout(120_000)]
+    public async Task ResolvedSquash_CommitWithoutMessage_LeavesOutGitsConflictHint()
+    {
+        using var sandbox = GitSandbox.Create();
+        var repo = await CreateScenarioAsync(sandbox);
+        Assert.AreEqual(MergeStatus.Conflicts, (await repo.MergeAsync("feature", new MergeOptions { Squash = true })).Status);
+        GitSandbox.WriteFile(repo, "a.txt", "resolved\n");
+        await sandbox.GitAsync(repo.WorkingDirectory, "add", "a.txt");
+
+        var commit = await repo.CommitAsync(null);
+
+        Assert.IsTrue(commit.Succeeded, commit.Message);
+        var message = await sandbox.GitAsync(repo.WorkingDirectory, "log", "-1", "--format=%B");
+        StringAssert.StartsWith(message, "Squashed commit of the following:");
+        StringAssert.DoesNotMatch(message, new System.Text.RegularExpressions.Regex("Conflicts"));
+    }
+
+    [TestMethod]
+    [Timeout(120_000)]
+    public async Task IntentToAddFile_IsNotPartOfTheSquash_AndSurvivesUndo()
+    {
+        using var sandbox = GitSandbox.Create();
+        var repo = await CreateScenarioAsync(sandbox, mainMoves: false);
+        GitSandbox.WriteFile(repo, "mine.txt", "my precious work\n");
+        await sandbox.GitAsync(repo.WorkingDirectory, "add", "--intent-to-add", "mine.txt");
+
+        var merge = await repo.MergeAsync("feature", new MergeOptions { Squash = true });
+        Assert.AreEqual(MergeStatus.Squashed, merge.Status, merge.Message);
+        var info = await repo.GetSquashMergeAsync();
+        Assert.IsNotNull(info);
+        CollectionAssert.AreEqual(new[] { "a.txt", "del.txt", "dir [1]/n2.txt", "n.txt" }, info.Paths.ToArray());
+
+        var undo = await repo.UndoSquashMergeAsync();
+        Assert.AreEqual(MergeStatus.Aborted, undo.Status, undo.Message);
+        Assert.AreEqual("my precious work\n", GitSandbox.ReadFile(repo.WorkingDirectory, "mine.txt"));
+        Assert.AreEqual("mine.txt", (await sandbox.GitAsync(repo.WorkingDirectory, "ls-files", "--", "mine.txt")).Trim(), "still added with intent");
+    }
+
+    /// <summary>Squashes (clean), then discards all of it with git, which leaves SQUASH_MSG behind.</summary>
+    private static async Task<GitRepository> CreateDiscardedSquashAsync(GitSandbox sandbox)
+    {
+        var repo = await CreateScenarioAsync(sandbox, conflict: false);
+        Assert.AreEqual(MergeStatus.Squashed, (await repo.MergeAsync("feature", new MergeOptions { Squash = true })).Status);
+        await sandbox.GitAsync(repo.WorkingDirectory, "restore", "--source=HEAD", "--staged", "--worktree", ".");
+        Assert.IsTrue(GitFileExists(repo, "SQUASH_MSG"), "precondition: git leaves the message behind");
+        return repo;
+    }
+
+    [TestMethod]
+    [Timeout(120_000)]
+    public async Task DiscardedSquash_LaterStagedWork_IsNotTakenForTheSquash()
+    {
+        using var sandbox = GitSandbox.Create();
+        var repo = await CreateDiscardedSquashAsync(sandbox);
+        Assert.IsNull(await repo.GetSquashMergeAsync(), "nothing of the squash is left");
+        var head = await repo.ResolveRevisionAsync("HEAD");
+
+        GitSandbox.WriteFile(repo, "unrelated.txt", "later work\n");
+        await repo.Index.StageAsync(new[] { "unrelated.txt" });
+
+        Assert.AreEqual(RepositoryState.None, (await repo.GetStatusAsync()).State);
+        Assert.IsNull(await repo.GetSquashMergeAsync());
+        Assert.AreEqual(MergeStatus.NoMergeInProgress, (await repo.ContinueMergeAsync()).Status);
+        Assert.AreEqual(head, await repo.ResolveRevisionAsync("HEAD"), "the later work isn't committed as the squash");
+    }
+
+    [TestMethod]
+    [Timeout(120_000)]
+    public async Task DiscardedSquash_LaterEditOfATouchedFile_IsNotTakenForTheSquash()
+    {
+        using var sandbox = GitSandbox.Create();
+        var repo = await CreateDiscardedSquashAsync(sandbox);
+        GitSandbox.WriteFile(repo, "a.txt", "my own edit\n");
+
+        Assert.AreEqual(RepositoryState.None, (await repo.GetStatusAsync()).State, "an unstaged edit isn't the squash's result");
+        await repo.Index.StageAsync(new[] { "a.txt" });
+        Assert.AreEqual(RepositoryState.None, (await repo.GetStatusAsync()).State, "nor once staged: the squash was seen to be gone");
+        Assert.AreEqual(MergeStatus.NoMergeInProgress, (await repo.UndoSquashMergeAsync()).Status);
+        Assert.AreEqual("my own edit\n", GitSandbox.ReadFile(repo.WorkingDirectory, "a.txt"));
+    }
+
+    [TestMethod]
+    [Timeout(120_000)]
+    public async Task DiscardedSquash_LaterStashConflict_IsNotASquashConflict()
+    {
+        using var sandbox = GitSandbox.Create();
+        var repo = await CreateScenarioAsync(sandbox, conflict: false);
+        // Stashed before the squash: stashing runs "reset --hard", which deletes SQUASH_MSG.
+        GitSandbox.WriteFile(repo, "a.txt", "stashed\n");
+        Assert.AreEqual(StashStatus.Succeeded, (await repo.Stash.PushAsync("mine")).Status);
+        Assert.AreEqual(MergeStatus.Squashed, (await repo.MergeAsync("feature", new MergeOptions { Squash = true })).Status);
+        await sandbox.GitAsync(repo.WorkingDirectory, "restore", "--source=HEAD", "--staged", "--worktree", ".");
+        Assert.AreEqual(RepositoryState.None, (await repo.GetStatusAsync()).State);
+
+        GitSandbox.WriteFile(repo, "a.txt", "staged since\n");
+        await repo.Index.StageAsync(new[] { "a.txt" });
+        Assert.AreEqual(StashStatus.Conflicts, (await repo.Stash.ApplyAsync()).Status);
+        Assert.IsTrue(GitFileExists(repo, "SQUASH_MSG"), "precondition: the leftover message is still there");
+
+        Assert.AreEqual(RepositoryState.None, (await repo.GetStatusAsync()).State);
+        Assert.AreEqual(RepositoryState.None, (await repo.Conflicts.GetOverviewAsync()).Operation);
+        Assert.AreEqual(MergeStatus.NoMergeInProgress, (await repo.UndoSquashMergeAsync()).Status);
+        Assert.IsTrue((await repo.GetStatusAsync()).HasConflicts, "the stash conflict is left alone");
+    }
+
+    [DataTestMethod]
+    [Timeout(120_000)]
+    [DataRow(true, true, DisplayName = "folder becomes a file, fast-forward squash")]
+    [DataRow(true, false, DisplayName = "folder becomes a file, squash with a merge")]
+    [DataRow(false, true, DisplayName = "file becomes a folder, fast-forward squash")]
+    [DataRow(false, false, DisplayName = "file becomes a folder, squash with a merge")]
+    public async Task SquashSwappingAFileAndAFolder_CanBeUndone(bool folderToFile, bool fastForward)
+    {
+        using var sandbox = GitSandbox.Create();
+        var repo = await sandbox.InitRepositoryAsync("repo");
+        var before = folderToFile ? "d/x.txt" : "d";
+        var after = folderToFile ? "d" : "d/x.txt";
+        GitSandbox.WriteFile(repo, before, "before\n");
+        GitSandbox.WriteFile(repo, "u.txt", "unrelated\n");
+        await sandbox.GitAsync(repo.WorkingDirectory, "add", "--all");
+        await sandbox.GitAsync(repo.WorkingDirectory, "commit", "--quiet", "-m", "Base");
+        await sandbox.GitAsync(repo.WorkingDirectory, "switch", "--quiet", "-c", "feature");
+        await sandbox.GitAsync(repo.WorkingDirectory, "rm", "--quiet", before);
+        GitSandbox.WriteFile(repo, after, "after\n");
+        await sandbox.GitAsync(repo.WorkingDirectory, "add", "--all");
+        await sandbox.GitAsync(repo.WorkingDirectory, "commit", "--quiet", "-m", "Swap");
+        await sandbox.GitAsync(repo.WorkingDirectory, "switch", "--quiet", "main");
+        if (!fastForward)
+            await sandbox.CommitFileAsync(repo, "m.txt", "main\n", "Main adds m");
+
+        var merge = await repo.MergeAsync("feature", new MergeOptions { Squash = true });
+        Assert.AreEqual(MergeStatus.Squashed, merge.Status, merge.Message);
+        Assert.AreEqual("after\n", GitSandbox.ReadFile(repo.WorkingDirectory, after));
+        Assert.IsTrue((await repo.GetSquashMergeAsync())?.CanUndo, "the undo data was saved");
+
+        var undo = await repo.UndoSquashMergeAsync();
+        Assert.AreEqual(MergeStatus.Aborted, undo.Status, undo.Message);
+        Assert.AreEqual("before\n", GitSandbox.ReadFile(repo.WorkingDirectory, before));
+        Assert.AreEqual(0, (await repo.GetStatusAsync()).Entries.Count);
+    }
+
+    [TestMethod]
+    [Timeout(120_000)]
+    public async Task SquashWithAutoStashConfigured_UndoKeepsOtherEdits()
+    {
+        using var sandbox = GitSandbox.Create();
+        var repo = await CreateScenarioAsync(sandbox);
+        await sandbox.GitAsync(repo.WorkingDirectory, "config", "merge.autoStash", "true");
+        GitSandbox.WriteFile(repo, "u.txt", "my edit\n");
+
+        Assert.AreEqual(MergeStatus.Conflicts, (await repo.MergeAsync("feature", new MergeOptions { Squash = true })).Status);
+        var undo = await repo.UndoSquashMergeAsync();
+
+        Assert.AreEqual(MergeStatus.Aborted, undo.Status, undo.Message);
+        Assert.AreEqual("my edit\n", GitSandbox.ReadFile(repo.WorkingDirectory, "u.txt"));
+        Assert.IsFalse((await sandbox.RunAsync(repo.WorkingDirectory, "rev-parse", "--verify", "--quiet", "MERGE_AUTOSTASH")).Succeeded,
+            "nothing is left in git's autostash");
+    }
+
+    [TestMethod]
+    [Timeout(120_000)]
+    public async Task SecondSquash_WhileOneIsPending_IsRefusedAndChangesNothing()
+    {
+        using var sandbox = GitSandbox.Create();
+        var repo = await CreateScenarioAsync(sandbox, mainMoves: false);
+        Assert.AreEqual(MergeStatus.Squashed, (await repo.MergeAsync("feature", new MergeOptions { Squash = true })).Status);
+        var message = File.ReadAllText(Path.Combine(repo.GitDirectory, "SQUASH_MSG"));
+
+        var second = await repo.MergeAsync("feature", new MergeOptions { Squash = true });
+
+        Assert.AreEqual(MergeStatus.Failed, second.Status, second.Message);
+        Assert.AreEqual(GitErrorKind.OperationInProgress, second.Error?.Kind);
+        Assert.AreEqual(message, File.ReadAllText(Path.Combine(repo.GitDirectory, "SQUASH_MSG")));
+        Assert.AreEqual(MergeStatus.Aborted, (await repo.UndoSquashMergeAsync()).Status, "the first squash can still be undone");
+        Assert.AreEqual(0, (await repo.GetStatusAsync()).Entries.Count);
+    }
+
+    /// <summary>
+    /// main and feature, where feature adds 20 *.bin files; a clean filter on *.bin counts how often git reads one into the
+    /// repository (the cost that matters for big LFS files).
+    /// </summary>
+    private static async Task<(GitRepository Repo, Func<int> Reads)> CreateCountedFilesScenarioAsync(GitSandbox sandbox)
+    {
+        var repo = await sandbox.InitRepositoryAsync("repo");
+        await sandbox.CommitFileAsync(repo, "u.txt", "unrelated\n", "Base");
+        await sandbox.GitAsync(repo.WorkingDirectory, "switch", "--quiet", "-c", "feature");
+        for (var i = 0; i < 20; i++)
+            GitSandbox.WriteFile(repo, $"f{i:00}.bin", $"asset {i}\n");
+        await sandbox.GitAsync(repo.WorkingDirectory, "add", "--all");
+        await sandbox.GitAsync(repo.WorkingDirectory, "commit", "--quiet", "-m", "Assets");
+        await sandbox.GitAsync(repo.WorkingDirectory, "switch", "--quiet", "main");
+        await sandbox.CommitFileAsync(repo, "m.txt", "main\n", "Main adds m");
+
+        var counter = sandbox.PathOf("clean-count.txt").Replace('\\', '/');
+        await sandbox.GitAsync(repo.WorkingDirectory, "config", "filter.count.clean", $"echo x >> '{counter}'; cat");
+        File.WriteAllText(Path.Combine(repo.GitDirectory, "info", "attributes"), "*.bin filter=count\n");
+        return (repo, () => File.Exists(counter) ? File.ReadAllLines(counter).Length : 0);
+    }
+
+    [TestMethod]
+    [Timeout(120_000)]
+    public async Task Squash_DoesNotReadTheFilesItWroteAgain()
+    {
+        using var sandbox = GitSandbox.Create();
+        var (repo, reads) = await CreateCountedFilesScenarioAsync(sandbox);
+
+        Assert.AreEqual(MergeStatus.Squashed, (await repo.MergeAsync("feature", new MergeOptions { Squash = true })).Status);
+
+        Assert.IsTrue(reads() <= 2, $"the squash read {reads()} of its 20 files again");
+        Assert.IsTrue((await repo.GetSquashMergeAsync())?.CanUndo);
+    }
+
+    [TestMethod]
+    [Timeout(120_000)]
+    public async Task UndoCheck_ReadsOnlyTheFilesThatChanged()
+    {
+        using var sandbox = GitSandbox.Create();
+        var (repo, reads) = await CreateCountedFilesScenarioAsync(sandbox);
+        Assert.AreEqual(MergeStatus.Squashed, (await repo.MergeAsync("feature", new MergeOptions { Squash = true })).Status);
+        // Index stat data the user's next status can trust (no racily clean entries), as when the user comes back later.
+        foreach (var file in Directory.GetFiles(repo.WorkingDirectory, "*.bin"))
+            File.SetLastWriteTimeUtc(file, DateTime.UtcNow.AddMinutes(-1));
+        await sandbox.GitAsync(repo.WorkingDirectory, "update-index", "-q", "--refresh");
+        GitSandbox.WriteFile(repo, "f00.bin", "changed since the squash\n");
+        var readsBefore = reads();
+
+        var undo = await repo.UndoSquashMergeAsync();
+
+        Assert.AreEqual(MergeStatus.LocalChangesWouldBeOverwritten, undo.Status, undo.Message);
+        CollectionAssert.AreEqual(new[] { "f00.bin" }, undo.BlockingLocalChanges.ToArray());
+        Assert.IsTrue(reads() - readsBefore <= 2, $"the undo check read {reads() - readsBefore} of the 20 files");
     }
 }

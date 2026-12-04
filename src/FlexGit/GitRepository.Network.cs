@@ -176,7 +176,8 @@ namespace FlexGit
         /// Conflicts leave the repository merging (<see cref="MergeStatus.Conflicts"/>). A squash merge
         /// (<see cref="MergeOptions.Squash"/>) that staged its result or stopped on conflicts leaves the repository
         /// <see cref="RepositoryState.SquashMerging"/>: commit it (<see cref="CommitAsync"/>, <see cref="ContinueMergeAsync"/>) or
-        /// take it back with <see cref="UndoSquashMergeAsync"/>.
+        /// take it back with <see cref="UndoSquashMergeAsync"/>. Another squash merge is refused until then
+        /// (<see cref="MergeStatus.Failed"/> with <see cref="GitErrorKind.OperationInProgress"/>, nothing changed).
         /// </summary>
         public async Task<MergeResult> MergeAsync(string revision, MergeOptions? options = null, IProgress<GitProgress>? progress = null,
             CancellationToken cancellationToken = default)
@@ -194,6 +195,9 @@ namespace FlexGit
                 _ => "--ff"
             });
             request.AddIf(options.Squash, "--squash");
+            // merge.autoStash would move unrelated local changes into git's autostash until the squash is committed, where
+            // undoing the squash can't bring them back. Without it, changes in the way are reported instead.
+            request.AddIf(options.Squash, "--no-autostash");
             if (options.Message != null)
                 request.Add("-m").Add(options.Message);
             request.Add(revision);
@@ -201,7 +205,18 @@ namespace FlexGit
             using (await Context.LockAsync(cancellationToken).ConfigureAwait(false))
             {
                 var before = await Context.TryRevParseAsync("HEAD", cancellationToken).ConfigureAwait(false);
-                var snapshot = options.Squash ? await TrySnapshotForSquashAsync(before, revision, cancellationToken).ConfigureAwait(false) : null;
+                SquashSnapshot? snapshot = null;
+                if (options.Squash)
+                {
+                    var statusBefore = await TryReadStatusAsync(cancellationToken).ConfigureAwait(false);
+                    if (statusBefore?.State == RepositoryState.SquashMerging)
+                    {
+                        const string pending = "A squash merge is pending. Commit it or undo it before starting another one.";
+                        return new MergeResult(MergeStatus.Failed, pending, before, new GitError(GitErrorKind.OperationInProgress, pending));
+                    }
+                    if (statusBefore != null)
+                        snapshot = await TrySnapshotForSquashAsync(before, revision, statusBefore, cancellationToken).ConfigureAwait(false);
+                }
                 var result = await Context.RunAsync(request, cancellationToken).ConfigureAwait(false);
                 var after = await Context.TryRevParseAsync("HEAD", cancellationToken).ConfigureAwait(false);
 

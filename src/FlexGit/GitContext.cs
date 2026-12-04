@@ -162,20 +162,41 @@ namespace FlexGit
                 request.Arguments.AddRange(ToRepositoryPaths(options.Paths).Select(GitArguments.LiteralPathspec));
             }
 
+            // Read before the status: git writes SQUASH_MSG after the index, so a status that runs after this sees that index.
+            var squashMessage = SquashMergeDetector.MessageIdentity(GitDirectory);
             var result = await RunCheckedAsync(request, cancellationToken).ConfigureAwait(false);
             var status = StatusParser.Parse(result.StandardOutput);
             status.State = RepositoryStateDetector.Detect(GitDirectory);
-            if (status.State == RepositoryState.None && File.Exists(SquashMergeDetector.MessagePath(GitDirectory)))
-            {
-                // Whether the squash is still pending depends on the whole status, not just the requested paths.
-                var pending = options.Paths != null && options.Paths.Count > 0
-                    ? (await ReadStatusAsync(new StatusOptions { UntrackedFiles = options.UntrackedFiles }, cancellationToken).ConfigureAwait(false)).State ==
-                      RepositoryState.SquashMerging
-                    : SquashMergeDetector.IsPending(GitDirectory, status.State, status, SquashMergeDetector.CurrentRecord(GitDirectory, status));
-                if (pending)
-                    status.State = RepositoryState.SquashMerging;
-            }
+            if (status.State == RepositoryState.None && await IsSquashPendingAsync(options, status, squashMessage, cancellationToken).ConfigureAwait(false))
+                status.State = RepositoryState.SquashMerging;
             return status;
+        }
+
+        /// <summary>
+        /// A squash merge is pending: git's SQUASH_MSG exists and some of the squash's result is in the index. A message seen
+        /// with nothing of its squash left is a leftover (<c>git restore</c> and <c>git checkout -- path</c> keep it) and is
+        /// noted as one, so work staged later isn't taken for the squash.
+        /// </summary>
+        /// <param name="messageBefore">SQUASH_MSG's identity before <paramref name="status"/> was read.</param>
+        private async Task<bool> IsSquashPendingAsync(StatusOptions options, RepositoryStatus status, string? messageBefore, CancellationToken cancellationToken)
+        {
+            var message = SquashMergeDetector.MessageIdentity(GitDirectory);
+            if (message == null)
+            {
+                SquashMergeDetector.ForgetStale(GitDirectory);
+                return false;
+            }
+            if (SquashMergeDetector.IsStale(GitDirectory, message))
+                return false;
+            // It depends on the whole index, not just the requested paths.
+            if (options.Paths != null && options.Paths.Count > 0)
+                return (await ReadStatusAsync(new StatusOptions { UntrackedFiles = UntrackedFilesMode.No }, cancellationToken).ConfigureAwait(false)).State ==
+                       RepositoryState.SquashMerging;
+            if (SquashMergeDetector.HasSquashChanges(status, SquashMergeDetector.CurrentRecord(GitDirectory, status)))
+                return true;
+            if (message == messageBefore)
+                SquashMergeDetector.MarkStale(GitDirectory, message);
+            return false;
         }
 
         public async Task<List<string>> ReadRemoteNamesAsync(CancellationToken cancellationToken)
