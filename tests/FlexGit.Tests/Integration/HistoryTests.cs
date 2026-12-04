@@ -181,4 +181,107 @@ public class HistoryTests
         Assert.AreEqual(GitObjectType.Commit, tags.Single(t => t.Name == "annotated").TargetType);
         Assert.AreEqual(GitObjectType.Tree, tags.Single(t => t.Name == "tree-tag").TargetType);
     }
+
+    private static async Task<string> HeadAsync(GitSandbox sandbox, GitRepository repo) =>
+        (await sandbox.GitAsync(repo.WorkingDirectory, "rev-parse", "HEAD")).Trim();
+
+    private static string[] Describe(IEnumerable<CommitFile> files) =>
+        files.Select(f => $"{f.Path}|{f.Change}|{f.OriginalPath}").ToArray();
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task CommitFiles_RootCommit_AllAdded()
+    {
+        using var sandbox = GitSandbox.Create();
+        var repo = await sandbox.InitRepositoryAsync("repo");
+        GitSandbox.WriteFile(repo, "data/b", "b");
+        await sandbox.GitAsync(repo.WorkingDirectory, "add", "data/b");
+        var root = await sandbox.CommitFileAsync(repo, "a", "a", "root");
+
+        var files = await repo.History.GetCommitFilesAsync(root);
+
+        CollectionAssert.AreEqual(new[] { "a|Added|", "data/b|Added|" }, Describe(files));
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task CommitFiles_ModifiedAddedDeleted()
+    {
+        using var sandbox = GitSandbox.Create();
+        var repo = await sandbox.InitRepositoryAsync("repo");
+        GitSandbox.WriteFile(repo, "data/b", "b");
+        await sandbox.GitAsync(repo.WorkingDirectory, "add", "data/b");
+        await sandbox.CommitFileAsync(repo, "a", "a", "root");
+        GitSandbox.WriteFile(repo, "a", "changed");
+        GitSandbox.WriteFile(repo, "c", "c");
+        File.Delete(Path.Combine(repo.WorkingDirectory, "data", "b"));
+        await sandbox.GitAsync(repo.WorkingDirectory, "add", "-A");
+        await sandbox.GitAsync(repo.WorkingDirectory, "commit", "--quiet", "-m", "change");
+
+        var files = await repo.History.GetCommitFilesAsync(await HeadAsync(sandbox, repo));
+
+        CollectionAssert.AreEqual(new[] { "a|Modified|", "c|Added|", "data/b|Deleted|" }, Describe(files));
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task CommitFiles_Rename()
+    {
+        using var sandbox = GitSandbox.Create();
+        var repo = await sandbox.InitRepositoryAsync("repo");
+        await sandbox.CommitFileAsync(repo, "a", "some content\nmore content\n", "root");
+        await sandbox.GitAsync(repo.WorkingDirectory, "mv", "a", "z");
+        await sandbox.GitAsync(repo.WorkingDirectory, "commit", "--quiet", "-m", "rename");
+
+        var files = await repo.History.GetCommitFilesAsync(await HeadAsync(sandbox, repo));
+
+        CollectionAssert.AreEqual(new[] { "z|Renamed|a" }, Describe(files));
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task CommitFiles_Merge_AgainstFirstParent()
+    {
+        using var sandbox = GitSandbox.Create();
+        var repo = await sandbox.InitRepositoryAsync("repo");
+        GitSandbox.WriteFile(repo, "f", "f");
+        await sandbox.GitAsync(repo.WorkingDirectory, "add", "f");
+        await sandbox.CommitFileAsync(repo, "m", "m", "base");
+        await sandbox.GitAsync(repo.WorkingDirectory, "checkout", "--quiet", "-b", "side");
+        await sandbox.CommitFileAsync(repo, "f", "f changed", "side");
+        await sandbox.GitAsync(repo.WorkingDirectory, "checkout", "--quiet", "main");
+        await sandbox.CommitFileAsync(repo, "m", "m changed", "main");
+        await sandbox.GitAsync(repo.WorkingDirectory, "merge", "--quiet", "--no-ff", "-m", "merge", "side");
+
+        var files = await repo.History.GetCommitFilesAsync(await HeadAsync(sandbox, repo));
+
+        CollectionAssert.AreEqual(new[] { "f|Modified|" }, Describe(files));
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task CommitFiles_UnknownSha_NotFound()
+    {
+        using var sandbox = GitSandbox.Create();
+        var repo = await sandbox.InitRepositoryAsync("repo");
+        await sandbox.CommitFileAsync(repo, "a", "a", "root");
+
+        var exception = await Assert.ThrowsExceptionAsync<GitCommandException>(
+            () => repo.History.GetCommitFilesAsync(new string('1', 40)));
+
+        Assert.AreEqual(GitErrorKind.NotFound, exception.Error.Kind);
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task CommitFiles_PathWithSpaces()
+    {
+        using var sandbox = GitSandbox.Create();
+        var repo = await sandbox.InitRepositoryAsync("repo");
+        var sha = await sandbox.CommitFileAsync(repo, "data/my file.txt", "x", "spaces");
+
+        var files = await repo.History.GetCommitFilesAsync(sha);
+
+        CollectionAssert.AreEqual(new[] { "data/my file.txt|Added|" }, Describe(files));
+    }
 }

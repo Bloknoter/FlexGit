@@ -92,6 +92,32 @@ namespace FlexGit
         }
 
         /// <summary>
+        /// Lists the files a commit changes, sorted by <see cref="CommitFile.Path"/> (ordinal). A commit is compared with its
+        /// first parent (so a merge shows what it brought into the first-parent line); a root commit with the empty tree.
+        /// </summary>
+        /// <exception cref="GitCommandException">The commit doesn't exist (<see cref="GitErrorKind.NotFound"/>), or git failed.</exception>
+        public async Task<IReadOnlyList<CommitFile>> GetCommitFilesAsync(string commit, CancellationToken cancellationToken = default)
+        {
+            GitArguments.EnsureSafeRef(commit, nameof(commit));
+
+            using (await Context.LockAsync(cancellationToken).ConfigureAwait(false))
+            {
+                var sha = await Context.TryRevParseAsync(commit, cancellationToken).ConfigureAwait(false)
+                    ?? throw new GitCommandException(new GitError(GitErrorKind.NotFound, $"The commit '{commit}' doesn't exist."));
+                var baseTree = await Context.TryRevParseAsync(sha + "^1", cancellationToken).ConfigureAwait(false)
+                    ?? await Context.ReadEmptyTreeAsync(cancellationToken).ConfigureAwait(false);
+
+                var request = Context.Request("diff-tree", "-r", "-z", "--name-status", "--find-renames", "--no-commit-id", baseTree, sha);
+                request.ReadOnly = true;
+                var result = await Context.RunCheckedAsync(request, cancellationToken).ConfigureAwait(false);
+                return StashParser.ParseNameStatus(result.StandardOutput)
+                    .Select(e => new CommitFile(e.Path, e.OldPath, e.Change))
+                    .OrderBy(f => f.Path, StringComparer.Ordinal)
+                    .ToList();
+            }
+        }
+
+        /// <summary>
         /// Reads a file's content at a revision. With <paramref name="applyFilters"/> (default) git's filters run,
         /// so Git LFS files return their real content instead of the pointer, and line endings match a checkout.
         /// </summary>
