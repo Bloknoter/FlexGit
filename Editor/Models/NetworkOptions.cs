@@ -100,10 +100,16 @@ namespace FlexGit
     {
         public FastForwardMode FastForward { get; set; } = FastForwardMode.Auto;
 
-        /// <summary>Stage the combined changes without committing (<c>--squash</c>).</summary>
+        /// <summary>
+        /// Stage the combined changes without committing (<c>--squash</c>). <c>merge.autoStash</c> isn't used for it (undoing the
+        /// squash couldn't restore the stashed changes): local changes in the way are reported instead.
+        /// </summary>
         public bool Squash { get; set; }
 
-        /// <summary>Merge commit message (null = git's default "Merge branch '...'").</summary>
+        /// <summary>
+        /// Merge commit message (null = git's default "Merge branch '...'"). git ignores it for a squash merge, which prepares
+        /// "Squashed commit of the following:" instead (<see cref="SquashMergeInfo.Message"/>): pass your message to the commit.
+        /// </summary>
         public string? Message { get; set; }
     }
 }

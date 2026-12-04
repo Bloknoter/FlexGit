@@ -122,6 +122,26 @@ namespace FlexGit
             return result.Succeeded ? result.StandardOutput.Trim() : null;
         }
 
+        /// <summary>
+        /// Resolves a commit and what to compare it with: its first parent, or the empty tree for a root commit (decided from
+        /// the commit's parent list, so a git failure throws instead of looking like a root). Caller holds the lock.
+        /// </summary>
+        /// <exception cref="GitCommandException">The commit doesn't exist (<see cref="GitErrorKind.NotFound"/>), or git failed.</exception>
+        public async Task<(string Sha, string BaseRevision)> ResolveCommitBaseAsync(string commit, CancellationToken cancellationToken)
+        {
+            var sha = await TryRevParseAsync(commit, cancellationToken).ConfigureAwait(false)
+                ?? throw new GitCommandException(new GitError(GitErrorKind.NotFound, $"The commit '{commit}' doesn't exist."));
+            var request = Request("rev-list", "--parents", "--max-count=1", "--end-of-options", sha);
+            request.ReadOnly = true;
+            var result = await RunCheckedAsync(request, cancellationToken).ConfigureAwait(false);
+            // "<sha> <parent1> <parent2>..."
+            var fields = result.StandardOutput.Split(new[] { ' ', '\n', '\r' }, StringSplitOptions.RemoveEmptyEntries);
+            var baseRevision = fields.Length > 1
+                ? fields[1]
+                : await ReadEmptyTreeAsync(cancellationToken).ConfigureAwait(false);
+            return (sha, baseRevision);
+        }
+
         public async Task<RepositoryStatus> ReadStatusAsync(StatusOptions? options, CancellationToken cancellationToken)
         {
             options ??= new StatusOptions();
@@ -142,10 +162,41 @@ namespace FlexGit
                 request.Arguments.AddRange(ToRepositoryPaths(options.Paths).Select(GitArguments.LiteralPathspec));
             }
 
+            // Read before the status: git writes SQUASH_MSG after the index, so a status that runs after this sees that index.
+            var squashMessage = SquashMergeDetector.MessageIdentity(GitDirectory);
             var result = await RunCheckedAsync(request, cancellationToken).ConfigureAwait(false);
             var status = StatusParser.Parse(result.StandardOutput);
             status.State = RepositoryStateDetector.Detect(GitDirectory);
+            if (status.State == RepositoryState.None && await IsSquashPendingAsync(options, status, squashMessage, cancellationToken).ConfigureAwait(false))
+                status.State = RepositoryState.SquashMerging;
             return status;
+        }
+
+        /// <summary>
+        /// A squash merge is pending: git's SQUASH_MSG exists and some of the squash's result is in the index. A message seen
+        /// with nothing of its squash left is a leftover (<c>git restore</c> and <c>git checkout -- path</c> keep it) and is
+        /// noted as one, so work staged later isn't taken for the squash.
+        /// </summary>
+        /// <param name="messageBefore">SQUASH_MSG's identity before <paramref name="status"/> was read.</param>
+        private async Task<bool> IsSquashPendingAsync(StatusOptions options, RepositoryStatus status, string? messageBefore, CancellationToken cancellationToken)
+        {
+            var message = SquashMergeDetector.MessageIdentity(GitDirectory);
+            if (message == null)
+            {
+                SquashMergeDetector.ForgetStale(GitDirectory);
+                return false;
+            }
+            if (SquashMergeDetector.IsStale(GitDirectory, message))
+                return false;
+            // It depends on the whole index, not just the requested paths.
+            if (options.Paths != null && options.Paths.Count > 0)
+                return (await ReadStatusAsync(new StatusOptions { UntrackedFiles = UntrackedFilesMode.No }, cancellationToken).ConfigureAwait(false)).State ==
+                       RepositoryState.SquashMerging;
+            if (SquashMergeDetector.HasSquashChanges(status, SquashMergeDetector.CurrentRecord(GitDirectory, status)))
+                return true;
+            if (message == messageBefore)
+                SquashMergeDetector.MarkStale(GitDirectory, message);
+            return false;
         }
 
         public async Task<List<string>> ReadRemoteNamesAsync(CancellationToken cancellationToken)

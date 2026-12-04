@@ -321,7 +321,9 @@ namespace FlexGit
         }
 
         /// <summary>
-        /// The merge/rebase/cherry-pick/revert that stopped. <see cref="RepositoryState.None"/> with conflicts usually means
+        /// The merge/rebase/cherry-pick/revert that stopped. <see cref="RepositoryState.SquashMerging"/> for a squash merge:
+        /// after resolving, commit (<see cref="GitRepository.ContinueMergeAsync"/>), or take it back with
+        /// <see cref="GitRepository.UndoSquashMergeAsync"/>. <see cref="RepositoryState.None"/> with conflicts usually means
         /// a stash apply/pop conflicted (the stash is kept). <see cref="StashCommands.GetApplyInProgressAsync"/> tells which
         /// stash; after resolving, call <see cref="StashCommands.FinishApplyAsync"/>, or <see cref="StashCommands.UndoApplyAsync"/>
         /// to go back to before the apply.

@@ -17,7 +17,7 @@ namespace FlexGit
 
         public const string TagFormat =
             "%(refname)%00%(refname:short)%00%(objecttype)%00%(objectname)%00%(*objectname)%00" +
-            "%(taggername)%00%(taggeremail)%00%(taggerdate:iso-strict)%00%(contents:subject)";
+            "%(taggername)%00%(taggeremail)%00%(taggerdate:iso-strict)%00%(contents:subject)%00%(*objecttype)";
 
         private static readonly Regex s_ahead = new Regex(@"ahead (\d+)", RegexOptions.Compiled);
         private static readonly Regex s_behind = new Regex(@"behind (\d+)", RegexOptions.Compiled);
@@ -83,7 +83,7 @@ namespace FlexGit
             foreach (var line in SplitLines(output))
             {
                 var f = line.Split('\0');
-                if (f.Length < 9)
+                if (f.Length < 10)
                     continue;
 
                 var isAnnotated = f[2] == "tag";
@@ -92,9 +92,20 @@ namespace FlexGit
                 if (isAnnotated && f[5].Length > 0)
                     tagger = new GitSignature(f[5], f[6].Trim('<', '>'), ParseDate(f[7]) ?? DateTimeOffset.MinValue);
 
-                tags.Add(new TagInfo(f[1], f[0], isAnnotated, target, tagger, isAnnotated ? f[8] : null));
+                tags.Add(new TagInfo(f[1], f[0], isAnnotated, target, ParseObjectType(isAnnotated ? f[9] : f[2]), tagger, isAnnotated ? f[8] : null));
             }
             return tags;
+        }
+
+        private static GitObjectType ParseObjectType(string type)
+        {
+            switch (type)
+            {
+                case "tree": return GitObjectType.Tree;
+                case "blob": return GitObjectType.Blob;
+                case "tag": return GitObjectType.Tag;
+                default: return GitObjectType.Commit;
+            }
         }
 
         /// <summary>Parses <c>git config -z --get-regexp ^remote\..*\.(url|pushurl)$</c>.</summary>

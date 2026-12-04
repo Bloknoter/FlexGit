@@ -69,6 +69,12 @@ namespace FlexGit
         NoOperationInProgress,
 
         /// <summary>The repository uses Git LFS but git-lfs is not installed.</summary>
-        LfsNotInstalled
+        LfsNotInstalled,
+
+        /// <summary>
+        /// Another operation must be finished first: a squash merge is pending (<see cref="RepositoryState.SquashMerging"/>)
+        /// when another squash merge starts. Commit or undo it.
+        /// </summary>
+        OperationInProgress
     }
 }

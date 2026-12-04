@@ -86,6 +86,14 @@ namespace FlexGit
             return GitErrorKind.Unknown;
         }
 
+        /// <summary>
+        /// For a <see cref="GitErrorKind.LocalChangesWouldBeOverwritten"/> error: true when git named untracked files
+        /// ("untracked working tree files would be overwritten/removed").
+        /// </summary>
+        public static bool MentionsUntrackedFiles(GitError error) =>
+            error.StandardError.IndexOf("untracked working tree file", StringComparison.OrdinalIgnoreCase) >= 0 ||
+            error.Message.IndexOf("untracked working tree file", StringComparison.OrdinalIgnoreCase) >= 0;
+
         public static GitError Classify(GitResult result)
         {
             var combined = result.StandardError + "\n" + result.StandardOutput;

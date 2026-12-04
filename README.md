@@ -68,13 +68,13 @@ if (push.Status == PushStatus.Rejected) { /* someone pushed first: pull, then pu
 | Area | Members |
 |---|---|
 | `GitRepository` (static) | `OpenAsync`, `IsRepositoryAsync`, `InitAsync`, `CloneAsync` |
-| `GitRepository` | `GetStatusAsync`, `GetState`, `CommitAsync`, `ResetAsync`, `FetchAsync`, `PullAsync`, `PushAsync`, `MergeAsync`, `AbortMergeAsync`, `ContinueMergeAsync`, `ResolveRevisionAsync`, `RunRawAsync` |
+| `GitRepository` | `GetStatusAsync`, `GetState`, `CommitAsync`, `ResetAsync`, `FetchAsync`, `PullAsync`, `PushAsync`, `MergeAsync`, `AbortMergeAsync`, `ContinueMergeAsync`, `GetSquashMergeAsync`, `UndoSquashMergeAsync`, `ResolveRevisionAsync`, `RunRawAsync` |
 | `repo.Index` | `StageAsync`, `StageAllAsync`, `UnstageAsync`, `UnstageAllAsync`, `DiscardAsync`, `DiscardAllAsync` |
-| `repo.Branches` | `ListAsync`, `GetCurrentAsync`, `GetCurrentNameAsync`, `ExistsAsync`, `CreateAsync`, `DeleteAsync`, `RenameAsync`, `SwitchAsync`, `DetachAsync`, `SetUpstreamAsync`, `UnsetUpstreamAsync`, `DeleteRemoteAsync` |
+| `repo.Branches` | `ListAsync`, `GetCurrentAsync`, `GetCurrentNameAsync`, `ExistsAsync`, `CreateAsync`, `DeleteAsync`, `RenameAsync`, `SwitchAsync`, `DetachAsync`, `SetUpstreamAsync`, `UnsetUpstreamAsync`, `DeleteRemoteAsync`, `ForcePushAsync`, `ListCommitsOnlyOnAsync` |
 | `repo.Remotes` | `ListAsync`, `GetAsync`, `AddAsync`, `SetUrlAsync`, `AddOrUpdateAsync`, `RemoveAsync`, `RenameAsync` |
 | `repo.Tags` | `ListAsync`, `ExistsAsync`, `CreateAsync`, `DeleteAsync`, `PushAsync`, `PushAllAsync`, `DeleteRemoteAsync` |
-| `repo.History` | `GetLogAsync`, `GetCommitAsync`, `ReadFileAsync` |
-| `repo.Diff` | `GetWorkingTreeDiffAsync`, `GetStashFileDiffAsync` |
+| `repo.History` | `GetLogAsync`, `CountAsync`, `GetCommitAsync`, `GetCommitFilesAsync`, `ReadFileAsync` |
+| `repo.Diff` | `GetWorkingTreeDiffAsync`, `GetStashFileDiffAsync`, `GetCommitFileDiffAsync` |
 | `repo.Stash` | `PushAsync`, `ListAsync`, `GetFilesAsync`, `ApplyAsync`, `PopAsync`, `BranchAsync`, `RenameAsync`, `DropAsync`, `ClearAsync`, `GetApplyInProgressAsync`, `FinishApplyAsync`, `UndoApplyAsync` |
 | `repo.Conflicts` | `ListAsync`, `GetOverviewAsync`, `GetFileAsync`, `ResolveAsync`, `RestoreConflictAsync`, `TakeOursAsync`, `TakeTheirsAsync`, `MarkResolvedAsync`, `MarkAllResolvedAsync`, `HasConflictMarkersAsync` |
 | `repo.Rebase` | `StartAsync`, `ContinueAsync`, `SkipAsync`, `AbortAsync`, `IsInProgress` |
@@ -118,7 +118,7 @@ await repo.ContinueMergeAsync();                                  // or repo.Reb
 - `ResolveAsync(file, ConflictChoice.Theirs)` applies one choice to every hunk. `file.GetResolvedText(...)` previews the result without writing.
 - Choosing `Ours` for every hunk keeps the other side's changes that merged cleanly. `TakeOursAsync` takes our whole version of the file instead.
 - `RestoreConflictAsync(paths, ConflictMarkerStyle.Diff3)` rewrites a still-unmerged file with all its original hunks, discarding edits made to it since.
-- During a rebase, "ours" is the branch you rebase onto and "theirs" is your commit. After a conflicted stash apply or pop, `Operation` is `None` and the stash is kept: finish with `repo.Stash.FinishApplyAsync` instead of continuing a merge (see [Stashes](#stashes)).
+- During a rebase, "ours" is the branch you rebase onto and "theirs" is your commit. After a conflicted stash apply or pop, `Operation` is `None` and the stash is kept: finish with `repo.Stash.FinishApplyAsync` instead of continuing a merge (see [Stashes](#stashes)). After a squash merge, `Operation` is `SquashMerging`: `ContinueMergeAsync` commits it, `UndoSquashMergeAsync` takes it back.
 - Hunks come from the conflict markers in the working-tree file, so manual edits are picked up. The `conflict-marker-size` attribute is respected. Text that isn't UTF-8 is copied byte for byte (custom text is written as UTF-8).
 
 ### Showing a file's changes
@@ -145,6 +145,55 @@ foreach (var entry in (await repo.GetStatusAsync()).Entries)
 - Untracked files are diffed as every line added. Deleted files show every old line as removed.
 - Pass the rename's old path (`StatusEntry.OriginalPath`) so a staged rename is reported as `Renamed` with only the edited lines. A move that isn't staged is a deletion plus an untracked file, as in git.
 - Git LFS files have no hunks, because git only compares LFS pointers. `OldSize` and `NewSize` are the sizes of the real content.
+
+### History
+
+```csharp
+var tips = (await repo.Branches.ListAsync()).Select(b => b.CanonicalName)
+    .Concat((await repo.Tags.ListAsync()).Select(t => t.CanonicalName)).ToList();
+var log = await repo.History.GetLogAsync(new LogQuery { Revisions = tips, Order = LogOrder.Topological, MaxCount = 500 });
+foreach (var commit in log)
+    Console.WriteLine($"{commit.Sha} {string.Join(",", commit.ParentShas)}");   // enough to draw a graph
+
+foreach (var file in await repo.History.GetCommitFilesAsync(log[0].Sha))      // file.Path, file.OriginalPath, file.Change
+{
+    var diff = await repo.Diff.GetCommitFileDiffAsync(log[0].Sha, file.Path, originalPath: file.OriginalPath);
+}
+
+foreach (var tag in await repo.Tags.ListAsync())
+    Console.WriteLine($"{tag.Name} -> {tag.TargetSha} ({tag.TargetType})");   // Commit, Tree, Blob or Tag
+```
+
+- `LogQuery.Revisions` lists the tips to walk from (shas, branches, tags, ...). Git gets them on stdin, so any number is fine. Each is checked like other refs. It overrides `Revision` and `AllRefs`, and an empty list returns no commits.
+- `LogQuery.Order`: `Default` (git's order), `Date` (`--date-order`) or `Topological` (`--topo-order`: children before parents, and the commits of a branch stay together).
+- `GetCommitFilesAsync` and `GetCommitFileDiffAsync` compare a commit with its first parent. A root commit is compared with the empty tree, and a merge only with its first parent. The files are sorted by path. An unknown commit gives a `GitCommandException` with `GitErrorKind.NotFound`.
+- `GetCommitFileDiffAsync` returns the same `FileDiff` as the stash and working-tree diffs. A path the commit didn't touch gives `DiffChangeKind.None`. Git LFS files are recognised from the working tree's `.gitattributes`, because git 2.32 can't read attributes from a commit, so a commit that changed those rules may be shown as it was before.
+- `TagInfo.TargetType` is the type of the object an annotated tag points to, one level down: a tag of a tag reports `Tag`, and `TargetSha` is then the inner tag. A lightweight tag reports the type of the object it names.
+- `History.CountAsync(query)` counts what a `LogQuery` selects (a revision, a range such as `main..feature`, `Revisions`, `AllRefs`, `Path`, `FirstParentOnly`) without listing it. `Skip`, `MaxCount` and `Order` don't apply.
+
+### Branches: force push, merging, squash merges
+
+```csharp
+// Commits that would be lost with the branch: not on any other branch, remote-tracking branch, tag or detached HEAD.
+var only = await repo.Branches.ListCommitsOnlyOnAsync("feature", maxCount: 20);   // only.Commits (newest first), only.TotalCount
+
+// Rewrite origin's "feature-old" with the local "feature", unless someone pushed there since our last fetch.
+var push = await repo.Branches.ForcePushAsync("feature", "origin", "feature-old");
+// Pushed, UpToDate, NoTrackingRef (fetch first), Rejected (push.RefUpdates[0].RejectReason: Stale, NotIntegrated, RemoteRejected, ...)
+
+var merge = await repo.MergeAsync("feature", new MergeOptions { Squash = true });
+if (merge.Status == MergeStatus.UntrackedFilesWouldBeOverwritten || merge.Status == MergeStatus.LocalChangesWouldBeOverwritten)
+    Console.WriteLine(string.Join("\n", merge.BlockingUntrackedFiles.Concat(merge.BlockingLocalChanges)));   // nothing was changed
+
+var squash = await repo.GetSquashMergeAsync();   // while GetStatusAsync() reports RepositoryState.SquashMerging
+if (squash != null && squash.CanUndo)
+    await repo.UndoSquashMergeAsync();           // or commit: repo.CommitAsync(null) / repo.ContinueMergeAsync()
+```
+
+- `ForcePushAsync` pushes with `--force-with-lease` against the destination's remote-tracking ref, so the push fails if the remote moved since the last fetch. It also checks that the commit the tracking ref holds was once on the local branch (its tip or its reflog). Otherwise the push would drop commits that were fetched but never integrated (`NotIntegrated`), which plain `--force-if-includes` can't check when the names differ. Without a tracking ref for the destination it refuses with `NoTrackingRef`. A rejected push changes nothing on the remote; `PushResult.RemoteMessages` holds what the remote's hooks said.
+- `ListCommitsOnlyOnAsync` takes a local or remote-tracking branch (short or full name). HEAD on that branch and symbolic refs such as `origin/HEAD` don't keep commits. FlexGit's own refs under `refs/flexgit/` and `refs/stash` are ignored.
+- When a merge (also `--squash` or a fast-forward) or a rebase refuses to start, `BlockingUntrackedFiles` and `BlockingLocalChanges` list why. A merge that isn't a fast-forward needs an index without staged changes, so every staged file is listed; a rebase lists every tracked change unless it auto-stashes. FlexGit works the lists out itself, because git prints them only as text.
+- A squash merge stays pending until it's committed or undone. Its conflicts report `RepositoryState.SquashMerging`, not `Merging`. A squash started by FlexGit is recorded in the git directory, so it can be undone after a restart. `UndoSquashMergeAsync` restores every path the squash touched (index and file: added files are deleted, overwritten ignored files come back) and nothing else. It refuses, changing nothing, when one of those files was edited after the squash (`BlockingLocalChanges`). Only the index counts: a squash is pending while a path it touched is staged or unmerged. Discarding or unstaging all of it ends it (as `git reset` would), and the `SQUASH_MSG` git leaves behind is then ignored, also when other work is staged later. Another squash merge is refused while one is pending (`GitErrorKind.OperationInProgress`), and `merge.autoStash` isn't used for squash merges. git ignores `MergeOptions.Message` for a squash; pass the message to `CommitAsync`.
 
 ### Stashes
 
@@ -179,7 +228,7 @@ switch (result.Status)
 - Methods that take a `StashEntry` find the stash by its commit, so an out-of-date list never applies or drops the wrong one: a stash that is gone gives `NotFound`. The `int` overloads use the position in the list as it is when they run.
 - Before git changes anything, apply, pop and branch refuse (`Failed`) during a merge, rebase, cherry-pick or revert, with unmerged files, or while an earlier stash apply that stopped on conflicts isn't finished or undone.
 - `MergeWithLocalChanges` merges the stash into files that also have local changes; in conflicts "ours" is the local version and "theirs" the stash. After a clean merge, what was staged stays staged exactly. `RestoreIndex` restores which changes were staged (`--index`); the two can't be combined.
-- A conflicted apply is recorded in the git directory, so `GetApplyInProgressAsync` still finds it after a restart. `UndoApplyAsync` restores the index and the files of every path the stash touches (and only those) to what they were before the apply. The record goes away by itself once it no longer applies: after a commit, or once nothing of the apply is left. Its undo data is kept reachable by a ref under `refs/flexgit/`, which `History.GetLogAsync` with `AllRefs` leaves out.
+- A conflicted apply is recorded in the git directory, so `GetApplyInProgressAsync` still finds it after a restart. `UndoApplyAsync` restores the index and the files of every path the stash touches (and only those) to what they were before the apply. The record goes away by itself once it no longer applies: after a commit, or once nothing of the apply is left. Its undo data is kept reachable by a ref under `refs/flexgit/`, which `History.GetLogAsync` and `History.CountAsync` with `AllRefs` leave out.
 - `BranchAsync(name, stash)` creates a branch at the stash's base commit and applies the stash there with its staging (`git stash branch`). It needs no tracked local changes, so it can't stop half-applied.
 - `RenameAsync` changes the message. The stash keeps its commit, branch and date, and moves to the top of the list.
 

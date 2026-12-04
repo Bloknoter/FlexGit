@@ -93,12 +93,12 @@ namespace FlexGit
                 if (entry.HasUntrackedFiles)
                 {
                     var untrackedFiles = await ReadTreePathsAsync(entry.Sha + "^3", cancellationToken).ConfigureAwait(false);
-                    var clashes = untrackedFiles.Where(p => !removedByCheckout.Contains(p) && PathExists(p)).ToList();
+                    var clashes = untrackedFiles.Where(p => !removedByCheckout.Contains(p) && _undo.PathExists(p)).ToList();
                     if (clashes.Count > 0)
                         return UntrackedClash(entry, clashes);
                 }
 
-                var blocking = Overlapping(status.Untracked.Select(e => e.Path), addedByCheckout);
+                var blocking = PathSets.Overlapping(status.Untracked.Select(e => e.Path), addedByCheckout);
                 if (blocking.Count > 0)
                     return new StashResult(StashStatus.LocalChangesWouldBeOverwritten,
                         "Untracked files would be overwritten by checking out the stash's base commit.", null, entry, blocking);
@@ -157,7 +157,7 @@ namespace FlexGit
                     return refusal;
 
                 var paths = await ReadStashPathsAsync(entry, options.RestoreIndex, cancellationToken).ConfigureAwait(false);
-                var clashes = paths.Untracked.Where(PathExists).ToList();
+                var clashes = paths.Untracked.Where(_undo.PathExists).ToList();
                 if (clashes.Count > 0)
                     return UntrackedClash(entry, clashes);
 
@@ -166,7 +166,7 @@ namespace FlexGit
                     .Where(e => e.IsUntracked || (!e.IsIgnored && !e.IsConflicted && e.WorkTreeStatus != FileStatus.Unmodified))
                     .Select(e => e.Path), StringComparer.Ordinal);
                 var tracked = paths.Tracked.Select(e => e.Path).ToList();
-                var overlap = Overlapping(localChanges, tracked);
+                var overlap = PathSets.Overlapping(localChanges, tracked);
                 if (overlap.Count > 0 && !options.MergeWithLocalChanges)
                     return new StashResult(StashStatus.LocalChangesWouldBeOverwritten,
                         "Your local changes to these files would be overwritten. Commit, stash or discard them, or merge the stash into them.",
@@ -177,8 +177,8 @@ namespace FlexGit
                 // Only paths whose working tree differs from the index need a snapshot of their own; the others are their
                 // index entries. A file the stash adds can also exist on disk as an ignored file, which status doesn't list.
                 var added = new HashSet<string>(paths.Tracked.Where(e => e.Change == DiffChangeKind.Added).Select(e => e.Path), StringComparer.Ordinal);
-                var snapshot = touched.Where(p => localChanges.Contains(p) || (added.Contains(p) && PathExists(p))).ToList();
-                var backup = await CreateBackupTreesAsync(snapshot, cancellationToken).ConfigureAwait(false);
+                var snapshot = touched.Where(p => localChanges.Contains(p) || (added.Contains(p) && _undo.PathExists(p))).ToList();
+                var backup = await _undo.CreateBackupTreesAsync(snapshot, cancellationToken).ConfigureAwait(false);
 
                 // From here on git changes files: finish consistently even if cancellation is requested.
                 var none = CancellationToken.None;
@@ -200,7 +200,7 @@ namespace FlexGit
                 if (result.Succeeded)
                 {
                     if (staged)
-                        await RestoreIndexEntriesAsync(backup.IndexTree, overlap, none).ConfigureAwait(false);
+                        await _undo.RestoreIndexEntriesAsync(backup.IndexTree, overlap, none).ConfigureAwait(false);
                     return new StashResult(StashStatus.Succeeded, $"Stash {verb} succeeded.", null, entry);
                 }
 
@@ -217,7 +217,7 @@ namespace FlexGit
                 }
 
                 if (staged)
-                    await RestoreIndexEntriesAsync(backup.IndexTree, overlap, none).ConfigureAwait(false);
+                    await _undo.RestoreIndexEntriesAsync(backup.IndexTree, overlap, none).ConfigureAwait(false);
                 var failure = Failure(result, entry);
                 return failure.Status == StashStatus.Conflicts ? new StashResult(StashStatus.Failed, failure.Message, failure.Error, entry) : failure;
             }
@@ -279,58 +279,9 @@ namespace FlexGit
             return StashParser.ParseNameStatus(result.StandardOutput);
         }
 
-        /// <summary>Restores these index entries from a tree; paths missing from it leave the index. Caller holds the lock.</summary>
-        private async Task RestoreIndexEntriesAsync(string tree, IReadOnlyCollection<string> repositoryPaths, CancellationToken cancellationToken)
-        {
-            if (repositoryPaths.Count == 0)
-                return;
-            var reset = Context.Request("reset", "--quiet", tree);
-            GitContext.AddPathspecsViaStdin(reset, repositoryPaths);
-            await Context.RunCheckedAsync(reset, cancellationToken).ConfigureAwait(false);
-        }
-
-        /// <summary>
-        /// The local paths that collide with <paramref name="others"/>: the same path, or one is a folder of the other
-        /// (a local file "a" blocks "a/b" and the other way round).
-        /// </summary>
-        private static List<string> Overlapping(IEnumerable<string> localPaths, IEnumerable<string> others)
-        {
-            var otherPaths = new HashSet<string>(others, StringComparer.Ordinal);
-            var otherFolders = new HashSet<string>(otherPaths.SelectMany(ParentFolders), StringComparer.Ordinal);
-            return localPaths
-                .Where(p => otherPaths.Contains(p) || otherFolders.Contains(p) || ParentFolders(p).Any(otherPaths.Contains))
-                .Distinct(StringComparer.Ordinal)
-                .OrderBy(p => p, StringComparer.Ordinal)
-                .ToList();
-        }
-
-        private static IEnumerable<string> ParentFolders(string path)
-        {
-            for (var slash = path.LastIndexOf('/'); slash > 0; slash = path.LastIndexOf('/', slash - 1))
-                yield return path.Substring(0, slash);
-        }
-
         private static StashResult UntrackedClash(StashEntry entry, List<string> clashes) =>
             new StashResult(StashStatus.UntrackedFilesWouldBeOverwritten,
                 "Untracked files of the stash already exist. Move or delete them first.", null, entry,
                 clashes.OrderBy(p => p, StringComparer.Ordinal).ToList());
-
-        /// <summary>A file, folder or link exists at this repository path (also a broken link).</summary>
-        private bool PathExists(string repositoryPath)
-        {
-            try
-            {
-                File.GetAttributes(_repository.GetFullPath(repositoryPath));
-                return true;
-            }
-            catch (UnauthorizedAccessException)
-            {
-                return true; // something is there, it just can't be read
-            }
-            catch (Exception e) when (e is IOException || e is ArgumentException || e is NotSupportedException)
-            {
-                return false; // FileNotFoundException, DirectoryNotFoundException (a parent is missing or is a file), invalid name
-            }
-        }
     }
 }

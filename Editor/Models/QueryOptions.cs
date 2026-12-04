@@ -45,6 +45,17 @@ namespace FlexGit
         System
     }
 
+    /// <summary>Commit ordering for <see cref="HistoryCommands.GetLogAsync"/>.</summary>
+    public enum LogOrder
+    {
+        /// <summary>Git's default: reverse chronological, but never a parent before all of its children are shown.</summary>
+        Default,
+        /// <summary>Commit date order (<c>--date-order</c>): no parent appears before its children.</summary>
+        Date,
+        /// <summary>Topological order (<c>--topo-order</c>): no parent before its children; a branch's commits stay together.</summary>
+        Topological
+    }
+
     /// <summary>Selects commits for <see cref="HistoryCommands.GetLogAsync"/>.</summary>
     public sealed class LogQuery
     {
@@ -53,6 +64,15 @@ namespace FlexGit
 
         /// <summary>Walk all refs instead of <see cref="Revision"/>.</summary>
         public bool AllRefs { get; set; }
+
+        /// <summary>
+        /// Explicit tips (shas, branches, tags, ...) to walk from. When not null it overrides <see cref="Revision"/> and
+        /// <see cref="AllRefs"/>; an empty list returns no commits. Any number of tips is allowed (they are sent via stdin).
+        /// </summary>
+        public IReadOnlyList<string>? Revisions { get; set; }
+
+        /// <summary>Commit ordering.</summary>
+        public LogOrder Order { get; set; }
 
         /// <summary>Only commits touching this path (repository-relative or absolute).</summary>
         public string? Path { get; set; }

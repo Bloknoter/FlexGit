@@ -12,7 +12,14 @@ namespace FlexGit
         Rebasing,
         CherryPicking,
         Reverting,
-        Bisecting
+        Bisecting,
+        /// <summary>
+        /// A squash merge whose result is staged (or stopped on conflicts) but not committed yet. Reported by
+        /// <see cref="GitRepository.GetStatusAsync"/> only, not by <see cref="GitRepository.GetState"/>: git leaves its
+        /// message file behind when the result is discarded, so telling the two apart needs the status. Details:
+        /// <see cref="GitRepository.GetSquashMergeAsync"/>.
+        /// </summary>
+        SquashMerging
     }
 
     /// <summary>Snapshot of <c>git status</c>: branch information plus changed paths.</summary>

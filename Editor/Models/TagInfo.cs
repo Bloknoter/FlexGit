@@ -2,15 +2,25 @@
 
 namespace FlexGit
 {
+    /// <summary>Kind of a git object.</summary>
+    public enum GitObjectType
+    {
+        Commit,
+        Tree,
+        Blob,
+        Tag
+    }
+
     /// <summary>A lightweight or annotated tag.</summary>
     public sealed class TagInfo
     {
-        internal TagInfo(string name, string canonicalName, bool isAnnotated, string targetSha, GitSignature? tagger, string? message)
+        internal TagInfo(string name, string canonicalName, bool isAnnotated, string targetSha, GitObjectType targetType, GitSignature? tagger, string? message)
         {
             Name = name;
             CanonicalName = canonicalName;
             IsAnnotated = isAnnotated;
             TargetSha = targetSha;
+            TargetType = targetType;
             Tagger = tagger;
             Message = message;
         }
@@ -25,6 +35,12 @@ namespace FlexGit
 
         /// <summary>Commit (or object) the tag points to.</summary>
         public string TargetSha { get; }
+
+        /// <summary>
+        /// Type of the object <see cref="TargetSha"/> names. An annotated tag reports the object it points to (one level), so a tag
+        /// that points at another tag reports <see cref="GitObjectType.Tag"/>.
+        /// </summary>
+        public GitObjectType TargetType { get; }
 
         /// <summary>Tagger of an annotated tag, otherwise null.</summary>
         public GitSignature? Tagger { get; }

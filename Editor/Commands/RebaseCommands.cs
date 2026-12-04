@@ -45,8 +45,30 @@ namespace FlexGit
                         ? new RebaseResult(RebaseStatus.UpToDate, "Current branch is up to date.", after, null)
                         : new RebaseResult(RebaseStatus.Completed, $"Rebased; HEAD is {GitRepository.Short(after)}.", after, null);
                 }
-                return await InterpretFailureAsync(result, after, cancellationToken).ConfigureAwait(false);
+
+                var failure = await InterpretFailureAsync(result, after, cancellationToken).ConfigureAwait(false);
+                if (failure.Status != RebaseStatus.LocalChangesWouldBeOverwritten || IsInProgress || before == null)
+                    return failure;
+                return await BlockedStartAsync(failure, before, onto ?? upstream, autoStash, cancellationToken).ConfigureAwait(false);
             }
+        }
+
+        /// <summary>A rebase git refused to start because files would be overwritten, with the blocking paths. Caller holds the lock.</summary>
+        private async Task<RebaseResult> BlockedStartAsync(RebaseResult failure, string head, string target, bool autoStash, CancellationToken cancellationToken)
+        {
+            var targetSha = await Context.TryRevParseAsync(target, cancellationToken).ConfigureAwait(false);
+            if (targetSha == null)
+                return failure;
+            var (untracked, local) = await BlockingPathFinder.ForRebaseAsync(Context, head, targetSha, autoStash, cancellationToken).ConfigureAwait(false);
+
+            var status = local.Count > 0 ? RebaseStatus.LocalChangesWouldBeOverwritten
+                : untracked.Count > 0 || (failure.Error != null && GitErrorClassifier.MentionsUntrackedFiles(failure.Error))
+                    ? RebaseStatus.UntrackedFilesWouldBeOverwritten
+                    : RebaseStatus.LocalChangesWouldBeOverwritten;
+            var message = status == RebaseStatus.UntrackedFilesWouldBeOverwritten
+                ? "Untracked files are in the way of the rebase. Move or delete them first."
+                : "Commit, stash or discard your local changes before rebasing.";
+            return new RebaseResult(status, message, failure.HeadSha, failure.Error, untracked, local);
         }
 
         /// <summary>Continues after the conflicts of the current step were resolved (and staged).</summary>

@@ -166,27 +166,60 @@ namespace FlexGit
         UpToDate,
         FastForwarded,
         Merged,
-        /// <summary>Squash merge: changes are staged but not committed.</summary>
+        /// <summary>
+        /// Squash merge: changes are staged but not committed. The repository reports
+        /// <see cref="RepositoryState.SquashMerging"/> until it is committed or undone.
+        /// </summary>
         Squashed,
+        /// <summary>
+        /// The merge stopped on conflicts. After a squash merge the repository is <see cref="RepositoryState.SquashMerging"/>,
+        /// otherwise <see cref="RepositoryState.Merging"/>.
+        /// </summary>
         Conflicts,
+        /// <summary>
+        /// Uncommitted changes to tracked files block the merge (<see cref="MergeResult.BlockingLocalChanges"/>, plus any
+        /// untracked files in <see cref="MergeResult.BlockingUntrackedFiles"/>). Nothing was changed.
+        /// </summary>
         LocalChangesWouldBeOverwritten,
         CannotFastForward,
         Aborted,
         NoMergeInProgress,
-        Failed
+        Failed,
+        /// <summary>Untracked files are where the merge puts files (<see cref="MergeResult.BlockingUntrackedFiles"/>). Nothing was changed.</summary>
+        UntrackedFilesWouldBeOverwritten
     }
 
-    /// <summary>Result of merge, merge abort and merge continue.</summary>
+    /// <summary>Result of merge, merge abort and merge continue, and of undoing a squash merge.</summary>
     public sealed class MergeResult : GitOperationResult<MergeStatus>
     {
-        internal MergeResult(MergeStatus status, string message, string? headSha, GitError? error)
+        private static readonly string[] s_noPaths = new string[0];
+
+        internal MergeResult(MergeStatus status, string message, string? headSha, GitError? error,
+            IReadOnlyList<string>? blockingUntrackedFiles = null, IReadOnlyList<string>? blockingLocalChanges = null)
             : base(status, message, error)
         {
             HeadSha = headSha;
+            BlockingUntrackedFiles = blockingUntrackedFiles ?? s_noPaths;
+            BlockingLocalChanges = blockingLocalChanges ?? s_noPaths;
         }
 
         /// <summary>HEAD after the operation.</summary>
         public string? HeadSha { get; }
+
+        /// <summary>
+        /// Untracked files (or folders of them) in the way of files the merge writes, for
+        /// <see cref="MergeStatus.UntrackedFilesWouldBeOverwritten"/> and <see cref="MergeStatus.LocalChangesWouldBeOverwritten"/>.
+        /// Sorted; empty otherwise. FlexGit works the list out itself (git only prints it as text), so in rare rename cases git
+        /// may refuse because of a file it doesn't contain.
+        /// </summary>
+        public IReadOnlyList<string> BlockingUntrackedFiles { get; }
+
+        /// <summary>
+        /// Tracked files whose uncommitted changes block the merge: changes to files the merge writes, and, for a merge that
+        /// isn't a fast-forward, every staged change. For an undo of a squash merge, the files changed since the squash.
+        /// Sorted; empty otherwise.
+        /// </summary>
+        public IReadOnlyList<string> BlockingLocalChanges { get; }
 
         public override bool Succeeded =>
             Status == MergeStatus.UpToDate || Status == MergeStatus.FastForwarded || Status == MergeStatus.Merged ||
@@ -243,8 +276,14 @@ namespace FlexGit
     {
         Pushed,
         UpToDate,
+        /// <summary>At least one ref was rejected; <see cref="PushRefUpdate.RejectReason"/> says why. Rejected refs are unchanged on the remote.</summary>
         Rejected,
-        Failed
+        Failed,
+        /// <summary>
+        /// <see cref="BranchCommands.ForcePushAsync"/> only: the destination has no remote-tracking ref (the remote's fetch
+        /// refspecs don't map it, or it was never fetched), so there is nothing to check the lease against. Nothing was sent.
+        /// </summary>
+        NoTrackingRef
     }
 
     /// <summary>How a single ref was updated by a push.</summary>
@@ -258,15 +297,43 @@ namespace FlexGit
         UpToDate
     }
 
+    /// <summary>Why a ref was rejected (<see cref="PushRefUpdate.RejectReason"/>).</summary>
+    public enum PushRejectReason
+    {
+        /// <summary>The ref wasn't rejected.</summary>
+        None,
+        /// <summary>The remote has commits the local branch doesn't have and the push wasn't forced: fetch and integrate them first.</summary>
+        NonFastForward,
+        /// <summary>
+        /// Force-with-lease failed: the remote ref is no longer where the remote-tracking ref says (someone pushed since
+        /// the last fetch). Fetch, integrate, then push again.
+        /// </summary>
+        Stale,
+        /// <summary>
+        /// The remote-tracking ref has commits the local branch never contained (fetched but not integrated), so forcing
+        /// would discard them. Integrate them, then push again.
+        /// </summary>
+        NotIntegrated,
+        /// <summary>The remote refused the update (hook, protected branch, permissions, its own non-fast-forward rule); see <see cref="PushRefUpdate.Reason"/> and <see cref="PushResult.RemoteMessages"/>.</summary>
+        RemoteRejected,
+        /// <summary>The ref (usually a tag) already exists on the remote.</summary>
+        AlreadyExists,
+        /// <summary>Any other rejection; see <see cref="PushRefUpdate.Reason"/>.</summary>
+        Other
+    }
+
     /// <summary>One line of <c>git push --porcelain</c>.</summary>
     public sealed class PushRefUpdate
     {
-        internal PushRefUpdate(PushRefStatus status, string source, string destination, string summary)
+        internal PushRefUpdate(PushRefStatus status, string source, string destination, string summary,
+            PushRejectReason rejectReason = PushRejectReason.None, string reason = "")
         {
             Status = status;
             Source = source;
             Destination = destination;
             Summary = summary;
+            RejectReason = rejectReason;
+            Reason = reason ?? string.Empty;
         }
 
         public PushRefStatus Status { get; }
@@ -280,20 +347,39 @@ namespace FlexGit
         /// <summary>git's summary, e.g. "abc..def" or "[rejected] (fetch first)".</summary>
         public string Summary { get; }
 
+        /// <summary>Why the ref was rejected; <see cref="PushRejectReason.None"/> unless <see cref="Status"/> is <see cref="PushRefStatus.Rejected"/>.</summary>
+        public PushRejectReason RejectReason { get; }
+
+        /// <summary>
+        /// For a rejected ref, git's reason text, e.g. "stale info" or, for <see cref="PushRejectReason.RemoteRejected"/>,
+        /// the remote's own reason such as "pre-receive hook declined". Empty otherwise.
+        /// </summary>
+        public string Reason { get; }
+
         public override string ToString() => $"{Status} {Source}:{Destination} {Summary}";
     }
 
     /// <summary>Result of a push.</summary>
     public sealed class PushResult : GitOperationResult<PushStatus>
     {
-        internal PushResult(PushStatus status, string message, IReadOnlyList<PushRefUpdate> refUpdates, GitError? error)
+        private static readonly string[] s_noMessages = new string[0];
+
+        internal PushResult(PushStatus status, string message, IReadOnlyList<PushRefUpdate> refUpdates, GitError? error,
+            IReadOnlyList<string>? remoteMessages = null)
             : base(status, message, error)
         {
             RefUpdates = refUpdates;
+            RemoteMessages = remoteMessages ?? s_noMessages;
         }
 
         /// <summary>Per-ref outcome.</summary>
         public IReadOnlyList<PushRefUpdate> RefUpdates { get; }
+
+        /// <summary>
+        /// What the remote printed (git's "remote:" lines without that prefix and without progress), e.g. a hook's or a
+        /// hosting service's explanation of a rejection. For display only.
+        /// </summary>
+        public IReadOnlyList<string> RemoteMessages { get; }
 
         public override bool Succeeded => Status == PushStatus.Pushed || Status == PushStatus.UpToDate;
     }
@@ -303,22 +389,42 @@ namespace FlexGit
         Completed,
         UpToDate,
         Conflicts,
+        /// <summary>
+        /// Uncommitted changes to tracked files (<see cref="RebaseResult.BlockingLocalChanges"/>, all of them: a rebase needs a
+        /// clean index and working tree unless it auto-stashes), plus any untracked files in the way. Nothing was changed.
+        /// </summary>
         LocalChangesWouldBeOverwritten,
         Aborted,
         NoRebaseInProgress,
-        Failed
+        Failed,
+        /// <summary>Untracked files are where the rebase's new base has files (<see cref="RebaseResult.BlockingUntrackedFiles"/>). The rebase didn't start.</summary>
+        UntrackedFilesWouldBeOverwritten
     }
 
     /// <summary>Result of rebase start/continue/skip/abort.</summary>
     public sealed class RebaseResult : GitOperationResult<RebaseStatus>
     {
-        internal RebaseResult(RebaseStatus status, string message, string? headSha, GitError? error)
+        private static readonly string[] s_noPaths = new string[0];
+
+        internal RebaseResult(RebaseStatus status, string message, string? headSha, GitError? error,
+            IReadOnlyList<string>? blockingUntrackedFiles = null, IReadOnlyList<string>? blockingLocalChanges = null)
             : base(status, message, error)
         {
             HeadSha = headSha;
+            BlockingUntrackedFiles = blockingUntrackedFiles ?? s_noPaths;
+            BlockingLocalChanges = blockingLocalChanges ?? s_noPaths;
         }
 
         public string? HeadSha { get; }
+
+        /// <summary>
+        /// When the rebase refused to start: untracked files (or folders of them) in the way of the new base's files. Sorted;
+        /// empty otherwise. Worked out by FlexGit, as for <see cref="MergeResult.BlockingUntrackedFiles"/>.
+        /// </summary>
+        public IReadOnlyList<string> BlockingUntrackedFiles { get; }
+
+        /// <summary>When the rebase refused to start: the tracked files with uncommitted changes. Sorted; empty otherwise.</summary>
+        public IReadOnlyList<string> BlockingLocalChanges { get; }
 
         public override bool Succeeded =>
             Status == RebaseStatus.Completed || Status == RebaseStatus.UpToDate || Status == RebaseStatus.Aborted;

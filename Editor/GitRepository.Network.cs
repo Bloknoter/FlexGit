@@ -173,7 +173,11 @@ namespace FlexGit
 
         /// <summary>
         /// Merges <paramref name="revision"/> (e.g. "feature" or "origin/main") into the current branch.
-        /// Conflicts leave the repository merging (<see cref="MergeStatus.Conflicts"/>).
+        /// Conflicts leave the repository merging (<see cref="MergeStatus.Conflicts"/>). A squash merge
+        /// (<see cref="MergeOptions.Squash"/>) that staged its result or stopped on conflicts leaves the repository
+        /// <see cref="RepositoryState.SquashMerging"/>: commit it (<see cref="CommitAsync"/>, <see cref="ContinueMergeAsync"/>) or
+        /// take it back with <see cref="UndoSquashMergeAsync"/>. Another squash merge is refused until then
+        /// (<see cref="MergeStatus.Failed"/> with <see cref="GitErrorKind.OperationInProgress"/>, nothing changed).
         /// </summary>
         public async Task<MergeResult> MergeAsync(string revision, MergeOptions? options = null, IProgress<GitProgress>? progress = null,
             CancellationToken cancellationToken = default)
@@ -191,6 +195,9 @@ namespace FlexGit
                 _ => "--ff"
             });
             request.AddIf(options.Squash, "--squash");
+            // merge.autoStash would move unrelated local changes into git's autostash until the squash is committed, where
+            // undoing the squash can't bring them back. Without it, changes in the way are reported instead.
+            request.AddIf(options.Squash, "--no-autostash");
             if (options.Message != null)
                 request.Add("-m").Add(options.Message);
             request.Add(revision);
@@ -198,6 +205,18 @@ namespace FlexGit
             using (await Context.LockAsync(cancellationToken).ConfigureAwait(false))
             {
                 var before = await Context.TryRevParseAsync("HEAD", cancellationToken).ConfigureAwait(false);
+                SquashSnapshot? snapshot = null;
+                if (options.Squash)
+                {
+                    var statusBefore = await TryReadStatusAsync(cancellationToken).ConfigureAwait(false);
+                    if (statusBefore?.State == RepositoryState.SquashMerging)
+                    {
+                        const string pending = "A squash merge is pending. Commit it or undo it before starting another one.";
+                        return new MergeResult(MergeStatus.Failed, pending, before, new GitError(GitErrorKind.OperationInProgress, pending));
+                    }
+                    if (statusBefore != null)
+                        snapshot = await TrySnapshotForSquashAsync(before, revision, statusBefore, cancellationToken).ConfigureAwait(false);
+                }
                 var result = await Context.RunAsync(request, cancellationToken).ConfigureAwait(false);
                 var after = await Context.TryRevParseAsync("HEAD", cancellationToken).ConfigureAwait(false);
 
@@ -205,9 +224,12 @@ namespace FlexGit
                 {
                     var upToDate = result.StandardOutput.IndexOf("Already up to date", StringComparison.OrdinalIgnoreCase) >= 0;
                     if (options.Squash)
-                        return upToDate
-                            ? new MergeResult(MergeStatus.UpToDate, "Already up to date.", after, null)
-                            : new MergeResult(MergeStatus.Squashed, "Changes are staged; commit to finish the squash merge.", after, null);
+                    {
+                        if (upToDate)
+                            return new MergeResult(MergeStatus.UpToDate, "Already up to date.", after, null);
+                        await RecordSquashAsync(snapshot, revision).ConfigureAwait(false);
+                        return new MergeResult(MergeStatus.Squashed, "Changes are staged; commit to finish the squash merge.", after, null);
+                    }
                     if (before == after)
                         return new MergeResult(MergeStatus.UpToDate, "Already up to date.", after, null);
                     if (await CountParentsAsync(after, cancellationToken).ConfigureAwait(false) > 1)
@@ -217,19 +239,49 @@ namespace FlexGit
 
                 var error = result.ToError();
                 if (await HasConflictsAsync(cancellationToken).ConfigureAwait(false))
-                    return new MergeResult(MergeStatus.Conflicts, "The merge produced conflicts. Resolve them, then continue.", after, error);
-
-                var status = error.Kind switch
                 {
-                    GitErrorKind.LocalChangesWouldBeOverwritten => MergeStatus.LocalChangesWouldBeOverwritten,
-                    GitErrorKind.CannotFastForward => MergeStatus.CannotFastForward,
-                    _ => MergeStatus.Failed
-                };
+                    if (!options.Squash)
+                        return new MergeResult(MergeStatus.Conflicts, "The merge produced conflicts. Resolve them, then continue.", after, error);
+                    await RecordSquashAsync(snapshot, revision).ConfigureAwait(false);
+                    return new MergeResult(MergeStatus.Conflicts,
+                        "The squash merge produced conflicts. Resolve them, then commit (or undo the squash merge).", after, error);
+                }
+
+                if (error.Kind == GitErrorKind.LocalChangesWouldBeOverwritten)
+                    return await BlockedMergeAsync(revision, options, before, after, error, cancellationToken).ConfigureAwait(false);
+                var status = error.Kind == GitErrorKind.CannotFastForward ? MergeStatus.CannotFastForward : MergeStatus.Failed;
                 return new MergeResult(status, error.Message, after, error);
             }
         }
 
-        /// <summary>Aborts a merge in progress and restores the pre-merge state.</summary>
+        /// <summary>The result of a merge git refused because files would be overwritten, with the blocking paths. Caller holds the lock.</summary>
+        private async Task<MergeResult> BlockedMergeAsync(string revision, MergeOptions options, string? before, string? after, GitError error,
+            CancellationToken cancellationToken)
+        {
+            var untracked = new List<string>();
+            var local = new List<string>();
+            var revisionSha = await Context.TryRevParseAsync(revision, cancellationToken).ConfigureAwait(false);
+            if (revisionSha != null)
+            {
+                var fastForward = options.FastForward != FastForwardMode.Never &&
+                                  (before == null || await IsAncestorAsync(before, revisionSha, cancellationToken).ConfigureAwait(false));
+                (untracked, local) = await BlockingPathFinder.ForMergeAsync(Context, before, revisionSha, fastForward,
+                    GitErrorClassifier.MentionsUntrackedFiles(error), cancellationToken).ConfigureAwait(false);
+            }
+
+            var status = local.Count > 0 ? MergeStatus.LocalChangesWouldBeOverwritten
+                : untracked.Count > 0 || GitErrorClassifier.MentionsUntrackedFiles(error) ? MergeStatus.UntrackedFilesWouldBeOverwritten
+                : MergeStatus.LocalChangesWouldBeOverwritten;
+            var message = status == MergeStatus.UntrackedFilesWouldBeOverwritten
+                ? "Untracked files are in the way of the merge. Move or delete them first."
+                : "Your local changes would be overwritten by the merge. Commit, stash or discard them first.";
+            return new MergeResult(status, message, after, error, untracked, local);
+        }
+
+        /// <summary>
+        /// Aborts a merge in progress and restores the pre-merge state. A squash merge isn't a merge in progress for git
+        /// (<see cref="MergeStatus.NoMergeInProgress"/>): take it back with <see cref="UndoSquashMergeAsync"/>.
+        /// </summary>
         public async Task<MergeResult> AbortMergeAsync(CancellationToken cancellationToken = default)
         {
             using (await Context.LockAsync(cancellationToken).ConfigureAwait(false))
@@ -245,12 +297,22 @@ namespace FlexGit
             }
         }
 
-        /// <summary>Concludes a merge after all conflicts were resolved (commits with git's prepared message).</summary>
+        /// <summary>
+        /// Concludes a merge, or a pending squash merge (<see cref="RepositoryState.SquashMerging"/>), after all conflicts were
+        /// resolved: commits with git's prepared message. A squash merge's commit has one parent.
+        /// </summary>
         public async Task<MergeResult> ContinueMergeAsync(CancellationToken cancellationToken = default)
         {
             using (await Context.LockAsync(cancellationToken).ConfigureAwait(false))
             {
-                if (RepositoryStateDetector.Detect(GitDirectory) != RepositoryState.Merging)
+                var state = RepositoryStateDetector.Detect(GitDirectory);
+                if (state == RepositoryState.None && File.Exists(SquashMergeDetector.MessagePath(GitDirectory)))
+                {
+                    var status = await Context.ReadStatusAsync(new StatusOptions { UntrackedFiles = UntrackedFilesMode.All }, cancellationToken).ConfigureAwait(false);
+                    if (status.State == RepositoryState.SquashMerging)
+                        return await CommitSquashAsync(status, cancellationToken).ConfigureAwait(false);
+                }
+                if (state != RepositoryState.Merging)
                     return new MergeResult(MergeStatus.NoMergeInProgress, "No merge in progress.", null, null);
                 if (await HasConflictsAsync(cancellationToken).ConfigureAwait(false))
                     return new MergeResult(MergeStatus.Conflicts, "Resolve all conflicts before continuing.", null, null);
@@ -273,24 +335,39 @@ namespace FlexGit
 
             var result = await Context.RunAsync(request, cancellationToken).ConfigureAwait(false);
             var updates = PushPorcelainParser.Parse(result.StandardOutput);
+            var remoteMessages = PushPorcelainParser.ParseRemoteMessages(result.StandardError);
 
             if (updates.Any(u => u.Status == PushRefStatus.Rejected))
             {
                 var error = result.ToError();
-                var rejected = string.Join(", ", updates.Where(u => u.Status == PushRefStatus.Rejected).Select(u => $"{u.Destination} {u.Summary}"));
-                return new PushResult(PushStatus.Rejected, $"Rejected: {rejected}. Pull first, then push again.", updates,
-                    new GitError(GitErrorKind.Rejected, error.Message, error.ExitCode, error.StandardError, error.CommandLine));
+                return new PushResult(PushStatus.Rejected, RejectionMessage(updates), updates,
+                    new GitError(GitErrorKind.Rejected, error.Message, error.ExitCode, error.StandardError, error.CommandLine), remoteMessages);
             }
 
             if (!result.Succeeded)
             {
                 var error = result.ToError();
-                return new PushResult(PushStatus.Failed, error.Message, updates, error);
+                return new PushResult(PushStatus.Failed, error.Message, updates, error, remoteMessages);
             }
 
             return updates.Count == 0 || updates.All(u => u.Status == PushRefStatus.UpToDate)
-                ? new PushResult(PushStatus.UpToDate, "Everything up-to-date.", updates, null)
-                : new PushResult(PushStatus.Pushed, "Pushed " + string.Join(", ", updates.Where(u => u.Status != PushRefStatus.UpToDate).Select(u => u.Destination)) + ".", updates, null);
+                ? new PushResult(PushStatus.UpToDate, "Everything up-to-date.", updates, null, remoteMessages)
+                : new PushResult(PushStatus.Pushed, "Pushed " + string.Join(", ", updates.Where(u => u.Status != PushRefStatus.UpToDate).Select(u => u.Destination)) + ".",
+                    updates, null, remoteMessages);
+        }
+
+        /// <summary>"Rejected: refs/heads/x (stale info). Fetch, integrate the remote's changes, then push again."</summary>
+        internal static string RejectionMessage(IEnumerable<PushRefUpdate> updates)
+        {
+            var rejected = updates.Where(u => u.Status == PushRefStatus.Rejected).ToList();
+            var message = "Rejected: " + string.Join(", ", rejected.Select(u => u.Reason.Length > 0 ? $"{u.Destination} ({u.Reason})" : u.Destination)) + ".";
+            if (rejected.Any(u => u.RejectReason == PushRejectReason.Stale || u.RejectReason == PushRejectReason.NotIntegrated))
+                return message + " Fetch, integrate the remote's changes, then push again.";
+            if (rejected.Any(u => u.RejectReason == PushRejectReason.NonFastForward))
+                return message + " Pull first, then push again.";
+            if (rejected.Any(u => u.RejectReason == PushRejectReason.RemoteRejected))
+                return message + " The remote refused the update.";
+            return message;
         }
 
         internal async Task<string> ResolvePushRemoteAsync(string? branch, CancellationToken cancellationToken)

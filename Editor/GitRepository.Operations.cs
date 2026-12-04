@@ -1,5 +1,6 @@
 #nullable enable
 using System.Collections.Generic;
+using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -23,6 +24,8 @@ namespace FlexGit
             else
             {
                 request.Add("--no-edit");
+                // git's prepared squash message (SQUASH_MSG) gets the conflict hint as comment lines.
+                request.AddIf(File.Exists(SquashMergeDetector.MessagePath(GitDirectory)), SquashMessageCleanup);
             }
             request.AddIf(options.Amend, "--amend");
             request.AddIf(options.AllowEmpty, "--allow-empty");
@@ -44,6 +47,8 @@ namespace FlexGit
                 }
 
                 var sha = await Context.TryRevParseAsync("HEAD", cancellationToken).ConfigureAwait(false);
+                // HEAD moved: a squash merge this commit finished no longer needs its undo data.
+                await ClearSquashRecordAsync(CancellationToken.None).ConfigureAwait(false);
                 return new CommitResult(CommitStatus.Committed, $"Committed {Short(sha)}.", sha, null);
             }
         }
