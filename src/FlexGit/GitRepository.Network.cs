@@ -273,24 +273,39 @@ namespace FlexGit
 
             var result = await Context.RunAsync(request, cancellationToken).ConfigureAwait(false);
             var updates = PushPorcelainParser.Parse(result.StandardOutput);
+            var remoteMessages = PushPorcelainParser.ParseRemoteMessages(result.StandardError);
 
             if (updates.Any(u => u.Status == PushRefStatus.Rejected))
             {
                 var error = result.ToError();
-                var rejected = string.Join(", ", updates.Where(u => u.Status == PushRefStatus.Rejected).Select(u => $"{u.Destination} {u.Summary}"));
-                return new PushResult(PushStatus.Rejected, $"Rejected: {rejected}. Pull first, then push again.", updates,
-                    new GitError(GitErrorKind.Rejected, error.Message, error.ExitCode, error.StandardError, error.CommandLine));
+                return new PushResult(PushStatus.Rejected, RejectionMessage(updates), updates,
+                    new GitError(GitErrorKind.Rejected, error.Message, error.ExitCode, error.StandardError, error.CommandLine), remoteMessages);
             }
 
             if (!result.Succeeded)
             {
                 var error = result.ToError();
-                return new PushResult(PushStatus.Failed, error.Message, updates, error);
+                return new PushResult(PushStatus.Failed, error.Message, updates, error, remoteMessages);
             }
 
             return updates.Count == 0 || updates.All(u => u.Status == PushRefStatus.UpToDate)
-                ? new PushResult(PushStatus.UpToDate, "Everything up-to-date.", updates, null)
-                : new PushResult(PushStatus.Pushed, "Pushed " + string.Join(", ", updates.Where(u => u.Status != PushRefStatus.UpToDate).Select(u => u.Destination)) + ".", updates, null);
+                ? new PushResult(PushStatus.UpToDate, "Everything up-to-date.", updates, null, remoteMessages)
+                : new PushResult(PushStatus.Pushed, "Pushed " + string.Join(", ", updates.Where(u => u.Status != PushRefStatus.UpToDate).Select(u => u.Destination)) + ".",
+                    updates, null, remoteMessages);
+        }
+
+        /// <summary>"Rejected: refs/heads/x (stale info). Fetch, integrate the remote's changes, then push again."</summary>
+        internal static string RejectionMessage(IEnumerable<PushRefUpdate> updates)
+        {
+            var rejected = updates.Where(u => u.Status == PushRefStatus.Rejected).ToList();
+            var message = "Rejected: " + string.Join(", ", rejected.Select(u => u.Reason.Length > 0 ? $"{u.Destination} ({u.Reason})" : u.Destination)) + ".";
+            if (rejected.Any(u => u.RejectReason == PushRejectReason.Stale || u.RejectReason == PushRejectReason.NotIntegrated))
+                return message + " Fetch, integrate the remote's changes, then push again.";
+            if (rejected.Any(u => u.RejectReason == PushRejectReason.NonFastForward))
+                return message + " Pull first, then push again.";
+            if (rejected.Any(u => u.RejectReason == PushRejectReason.RemoteRejected))
+                return message + " The remote refused the update.";
+            return message;
         }
 
         internal async Task<string> ResolvePushRemoteAsync(string? branch, CancellationToken cancellationToken)

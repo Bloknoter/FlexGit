@@ -165,6 +165,7 @@ public class NetworkOperationsTests
         Assert.AreEqual(PushStatus.Rejected, rejected.Status, rejected.Message);
         Assert.AreEqual(GitErrorKind.Rejected, rejected.Error!.Kind);
         Assert.AreEqual(PushRefStatus.Rejected, rejected.RefUpdates.Single().Status);
+        Assert.AreEqual(PushRejectReason.NonFastForward, rejected.RefUpdates.Single().RejectReason);
 
         var deleted = await bob.Branches.DeleteRemoteAsync("feature/bob");
         Assert.AreEqual(PushStatus.Pushed, deleted.Status, deleted.Message);
