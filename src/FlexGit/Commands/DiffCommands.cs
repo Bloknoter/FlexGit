@@ -143,6 +143,52 @@ namespace FlexGit
         }
 
         /// <summary>
+        /// Compares one file of a commit with the commit's first parent (a root commit with the empty tree): what the commit
+        /// changed in that file, in the same <see cref="FileDiff"/> form as <see cref="GetWorkingTreeDiffAsync"/>.
+        /// </summary>
+        /// <remarks>
+        /// Runs <c>git diff-tree -p</c> with the same pinned options as the working-tree diff. Binary and Git LFS files follow
+        /// the same rules: no hunks, and LFS sizes are the real content's sizes, read from the pointers.
+        /// <see cref="FileDiff.IsLfs"/> comes from the <c>.gitattributes</c> of the working tree, not of the commit.
+        /// <see cref="FileDiff.OldSize"/> is the size in the parent, <see cref="FileDiff.NewSize"/> the size in the commit.
+        /// A path the commit doesn't change returns <see cref="DiffChangeKind.None"/> with no sizes.
+        /// </remarks>
+        /// <param name="commit">A commit id or any revision that names a commit.</param>
+        /// <param name="path">The file, absolute or relative to the repository root (<see cref="CommitFile.Path"/>).</param>
+        /// <param name="contextLines">Unchanged lines shown around each change (git's default is 3).</param>
+        /// <param name="originalPath">For a renamed file, the path in the parent (<see cref="CommitFile.OriginalPath"/>).</param>
+        /// <exception cref="ArgumentOutOfRangeException"><paramref name="contextLines"/> is negative.</exception>
+        /// <exception cref="GitCommandException">The commit doesn't exist (<see cref="GitErrorKind.NotFound"/>), or git failed.</exception>
+        public async Task<FileDiff> GetCommitFileDiffAsync(string commit, string path, int contextLines = 3, string? originalPath = null,
+            CancellationToken cancellationToken = default)
+        {
+            GitArguments.EnsureSafeRef(commit, nameof(commit));
+            if (contextLines < 0)
+                throw new ArgumentOutOfRangeException(nameof(contextLines), "Context lines cannot be negative.");
+            var repositoryPath = Context.ToRepositoryPath(path);
+            var repositoryOriginalPath = string.IsNullOrWhiteSpace(originalPath) ? null : Context.ToRepositoryPath(originalPath!);
+            var pathspecs = new List<string> { repositoryPath };
+            if (repositoryOriginalPath != null && !string.Equals(repositoryOriginalPath, repositoryPath, StringComparison.Ordinal))
+                pathspecs.Add(repositoryOriginalPath);
+
+            using (await Context.LockAsync(cancellationToken).ConfigureAwait(false))
+            {
+                var (sha, baseRevision) = await Context.ResolveCommitBaseAsync(commit, cancellationToken).ConfigureAwait(false);
+                var attributes = await ReadAttributesAsync(repositoryPath, cancellationToken).ConfigureAwait(false);
+                var isLfs = attributes.TryGetValue("filter", out var filter) && filter == "lfs";
+
+                var request = PatchRequest("diff-tree", new[] { "-r", "--no-commit-id", baseRevision, sha }, pathspecs,
+                    isLfs ? Math.Max(contextLines, LfsPointerContextLines) : contextLines);
+                var result = await Context.RunCheckedAsync(request, cancellationToken).ConfigureAwait(false);
+                var section = DiffParser.Parse(result.StandardOutputBytes)
+                    .FirstOrDefault(s => string.Equals(s.NewPath, repositoryPath, StringComparison.Ordinal));
+                if (section != null)
+                    return await ToFileDiffAsync(section, repositoryPath, isLfs, null, true, cancellationToken).ConfigureAwait(false);
+                return new FileDiff(repositoryPath, null, DiffChangeKind.None, false, false, isLfs, null, null, new DiffHunk[0]);
+            }
+        }
+
+        /// <summary>
         /// Turns a patch section into a <see cref="FileDiff"/>. The new size is <paramref name="workingTreeSize"/>, or with
         /// <paramref name="newSideIsBlob"/> the size of the new blob (the LFS pointer's size for LFS files). Caller holds the lock.
         /// </summary>

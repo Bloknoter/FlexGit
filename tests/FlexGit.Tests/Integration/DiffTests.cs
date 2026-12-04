@@ -355,4 +355,143 @@ public class DiffTests
         Assert.AreEqual(0, untracked.Hunks.Count);
         Assert.AreEqual(700L, untracked.NewSize);
     }
+
+    private static async Task<string> CommitAllAsync(GitSandbox sandbox, GitRepository repo, string message)
+    {
+        await sandbox.GitAsync(repo.WorkingDirectory, "add", "--all");
+        await sandbox.GitAsync(repo.WorkingDirectory, "commit", "--quiet", "-m", message);
+        return (await sandbox.GitAsync(repo.WorkingDirectory, "rev-parse", "HEAD")).Trim();
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task CommitDiff_Modified_Hunks()
+    {
+        using var sandbox = GitSandbox.Create();
+        var repo = await CreateRepositoryAsync(sandbox, "a\n");
+        var sha = await sandbox.CommitFileAsync(repo, Path, "b\n", "Edit");
+
+        var diff = await repo.Diff.GetCommitFileDiffAsync(sha, Path);
+
+        Assert.AreEqual(DiffChangeKind.Modified, diff.Change);
+        AssertSequence(new[] { "-a [1|-]", "+b [-|1]" }, Describe(diff.Hunks.Single()));
+        Assert.AreEqual(2L, diff.OldSize);
+        Assert.AreEqual(2L, diff.NewSize);
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task CommitDiff_Added_AllAdded()
+    {
+        using var sandbox = GitSandbox.Create();
+        var repo = await CreateRepositoryAsync(sandbox, "a\n");
+        var sha = await sandbox.CommitFileAsync(repo, "data/new.txt", Lines("x", "y"), "Add");
+
+        var diff = await repo.Diff.GetCommitFileDiffAsync(sha, "data/new.txt");
+
+        Assert.AreEqual(DiffChangeKind.Added, diff.Change);
+        AssertSequence(new[] { "+x [-|1]", "+y [-|2]" }, Describe(diff.Hunks.Single()));
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task CommitDiff_Deleted_AllRemoved()
+    {
+        using var sandbox = GitSandbox.Create();
+        var repo = await CreateRepositoryAsync(sandbox, Lines("x", "y"));
+        File.Delete(repo.GetFullPath(Path));
+        var sha = await CommitAllAsync(sandbox, repo, "Delete");
+
+        var diff = await repo.Diff.GetCommitFileDiffAsync(sha, Path);
+
+        Assert.AreEqual(DiffChangeKind.Deleted, diff.Change);
+        AssertSequence(new[] { "-x [1|-]", "-y [2|-]" }, Describe(diff.Hunks.Single()));
+        Assert.IsNull(diff.NewSize);
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task CommitDiff_Renamed_BothPaths()
+    {
+        using var sandbox = GitSandbox.Create();
+        var repo = await sandbox.InitRepositoryAsync("repo");
+        await sandbox.CommitFileAsync(repo, "data/a.txt", Lines("1", "2", "3", "4", "5", "6"), "Base");
+        await sandbox.GitAsync(repo.WorkingDirectory, "mv", "data/a.txt", "data/z.txt");
+        GitSandbox.WriteFile(repo, "data/z.txt", Lines("1", "2", "3", "four", "5", "6"));
+        var sha = await CommitAllAsync(sandbox, repo, "Rename");
+
+        var diff = await repo.Diff.GetCommitFileDiffAsync(sha, "data/z.txt", originalPath: "data/a.txt");
+
+        Assert.AreEqual(DiffChangeKind.Renamed, diff.Change);
+        Assert.AreEqual("data/a.txt", diff.OldPath);
+        Assert.AreEqual(2, diff.Hunks.Single().Lines.Count(l => l.Kind != DiffLineKind.Unchanged));
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task CommitDiff_Untouched_None()
+    {
+        using var sandbox = GitSandbox.Create();
+        var repo = await CreateRepositoryAsync(sandbox, "a\n");
+        await sandbox.CommitFileAsync(repo, "data/x.txt", "x\n", "X");
+        var sha = await sandbox.CommitFileAsync(repo, Path, "b\n", "Edit other");
+
+        var diff = await repo.Diff.GetCommitFileDiffAsync(sha, "data/x.txt");
+
+        Assert.AreEqual(DiffChangeKind.None, diff.Change);
+        Assert.AreEqual(0, diff.Hunks.Count);
+        Assert.IsNull(diff.OldSize);
+        Assert.IsNull(diff.NewSize);
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task CommitDiff_RootCommit()
+    {
+        using var sandbox = GitSandbox.Create();
+        var repo = await CreateRepositoryAsync(sandbox, Lines("a", "b"));
+        var root = (await sandbox.GitAsync(repo.WorkingDirectory, "rev-parse", "HEAD")).Trim();
+        await sandbox.CommitFileAsync(repo, Path, "c\n", "Later");
+
+        var diff = await repo.Diff.GetCommitFileDiffAsync(root, Path);
+
+        Assert.AreEqual(DiffChangeKind.Added, diff.Change);
+        Assert.AreEqual(2, diff.Hunks.Single().Lines.Count);
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task CommitDiff_UnknownCommit_ThrowsNotFound()
+    {
+        using var sandbox = GitSandbox.Create();
+        var repo = await CreateRepositoryAsync(sandbox, "a\n");
+
+        var ex = await Assert.ThrowsExceptionAsync<GitCommandException>(() => repo.Diff.GetCommitFileDiffAsync("0123456789abcdef", Path));
+        Assert.AreEqual(GitErrorKind.NotFound, ex.Error.Kind);
+    }
+
+    [TestMethod]
+    [TestCategory("Lfs")]
+    [Timeout(120_000)]
+    public async Task CommitDiff_Lfs_Sizes()
+    {
+        using var sandbox = GitSandbox.Create();
+        var repo = await sandbox.InitRepositoryAsync("repo");
+        if (!repo.Lfs.IsInstalled)
+            Assert.Inconclusive("git-lfs is not installed on this machine.");
+        await repo.Lfs.EnsureInstalledAsync();
+        await repo.Lfs.TrackAsync("*.bin");
+        Directory.CreateDirectory(repo.GetFullPath("data"));
+        await File.WriteAllBytesAsync(repo.GetFullPath("data/big.bin"), new byte[10]);
+        await CommitAllAsync(sandbox, repo, "Small");
+        await File.WriteAllBytesAsync(repo.GetFullPath("data/big.bin"), new byte[20]);
+        var sha = await CommitAllAsync(sandbox, repo, "Bigger");
+
+        var diff = await repo.Diff.GetCommitFileDiffAsync(sha, "data/big.bin");
+
+        Assert.IsTrue(diff.IsLfs);
+        Assert.AreEqual(10L, diff.OldSize);
+        Assert.AreEqual(20L, diff.NewSize);
+        Assert.AreEqual(0, diff.Hunks.Count);
+    }
 }

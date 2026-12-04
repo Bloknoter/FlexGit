@@ -122,6 +122,26 @@ namespace FlexGit
             return result.Succeeded ? result.StandardOutput.Trim() : null;
         }
 
+        /// <summary>
+        /// Resolves a commit and what to compare it with: its first parent, or the empty tree for a root commit (decided from
+        /// the commit's parent list, so a git failure throws instead of looking like a root). Caller holds the lock.
+        /// </summary>
+        /// <exception cref="GitCommandException">The commit doesn't exist (<see cref="GitErrorKind.NotFound"/>), or git failed.</exception>
+        public async Task<(string Sha, string BaseRevision)> ResolveCommitBaseAsync(string commit, CancellationToken cancellationToken)
+        {
+            var sha = await TryRevParseAsync(commit, cancellationToken).ConfigureAwait(false)
+                ?? throw new GitCommandException(new GitError(GitErrorKind.NotFound, $"The commit '{commit}' doesn't exist."));
+            var request = Request("rev-list", "--parents", "--max-count=1", "--end-of-options", sha);
+            request.ReadOnly = true;
+            var result = await RunCheckedAsync(request, cancellationToken).ConfigureAwait(false);
+            // "<sha> <parent1> <parent2>..."
+            var fields = result.StandardOutput.Split(new[] { ' ', '\n', '\r' }, StringSplitOptions.RemoveEmptyEntries);
+            var baseRevision = fields.Length > 1
+                ? fields[1]
+                : await ReadEmptyTreeAsync(cancellationToken).ConfigureAwait(false);
+            return (sha, baseRevision);
+        }
+
         public async Task<RepositoryStatus> ReadStatusAsync(StatusOptions? options, CancellationToken cancellationToken)
         {
             options ??= new StatusOptions();

@@ -102,10 +102,7 @@ namespace FlexGit
 
             using (await Context.LockAsync(cancellationToken).ConfigureAwait(false))
             {
-                var sha = await Context.TryRevParseAsync(commit, cancellationToken).ConfigureAwait(false)
-                    ?? throw new GitCommandException(new GitError(GitErrorKind.NotFound, $"The commit '{commit}' doesn't exist."));
-                var baseTree = await Context.TryRevParseAsync(sha + "^1", cancellationToken).ConfigureAwait(false)
-                    ?? await Context.ReadEmptyTreeAsync(cancellationToken).ConfigureAwait(false);
+                var (sha, baseTree) = await Context.ResolveCommitBaseAsync(commit, cancellationToken).ConfigureAwait(false);
 
                 var request = Context.Request("diff-tree", "-r", "-z", "--name-status", "--find-renames", "--no-commit-id", baseTree, sha);
                 request.ReadOnly = true;
