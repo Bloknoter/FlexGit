@@ -250,7 +250,8 @@ namespace FlexGit
             {
                 var fastForward = options.FastForward != FastForwardMode.Never &&
                                   (before == null || await IsAncestorAsync(before, revisionSha, cancellationToken).ConfigureAwait(false));
-                (untracked, local) = await BlockingPathFinder.ForMergeAsync(Context, before, revisionSha, fastForward, cancellationToken).ConfigureAwait(false);
+                (untracked, local) = await BlockingPathFinder.ForMergeAsync(Context, before, revisionSha, fastForward,
+                    GitErrorClassifier.MentionsUntrackedFiles(error), cancellationToken).ConfigureAwait(false);
             }
 
             var status = local.Count > 0 ? MergeStatus.LocalChangesWouldBeOverwritten

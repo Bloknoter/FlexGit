@@ -50,14 +50,15 @@ namespace FlexGit
                 var detached = (await Context.RunAsync(symbolicHead, cancellationToken).ConfigureAwait(false)).ExitCode == 1;
 
                 var input = new StringBuilder();
-                input.Append(target).Append('\n').Append("--not\n");
+                // "^ref" lines rather than "--not": older git (2.32) refuses options on stdin.
+                input.Append(target).Append('\n');
                 foreach (var pair in refs)
                 {
                     if (pair.Value == null && !string.Equals(pair.Key, target, StringComparison.Ordinal))
-                        input.Append(pair.Key).Append('\n');
+                        input.Append('^').Append(pair.Key).Append('\n');
                 }
                 if (detached)
-                    input.Append("HEAD\n");
+                    input.Append("^HEAD\n");
                 var standardInput = GitArguments.Utf8(input.ToString());
 
                 var count = Context.Request("rev-list", "--count", "--stdin");

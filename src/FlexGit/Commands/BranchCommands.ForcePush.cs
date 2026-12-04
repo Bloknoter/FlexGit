@@ -112,13 +112,18 @@ namespace FlexGit
             reflog.ReadOnly = true;
             var entries = await Context.RunAsync(reflog, cancellationToken).ConfigureAwait(false);
 
-            // "<commit> --not <tip> <reflog entries>" lists nothing when one of them reaches the commit.
+            // "<commit> ^<tip> ^<reflog entries>" lists nothing when one of them reaches the commit. "^" lines rather than
+            // "--not": older git (2.32) refuses options on stdin.
             var input = new StringBuilder();
-            input.Append(commit).Append('\n').Append("--not\n").Append(localSha).Append('\n');
+            input.Append(commit).Append('\n').Append('^').Append(localSha).Append('\n');
             if (entries.Succeeded)
             {
                 foreach (var line in RefParser.SplitLines(entries.StandardOutput))
-                    input.Append(line.Trim()).Append('\n');
+                {
+                    var sha = line.Trim();
+                    if (sha.Length > 0)
+                        input.Append('^').Append(sha).Append('\n');
+                }
             }
 
             var check = Context.Request("rev-list", "--ignore-missing", "--max-count=1", "--stdin");

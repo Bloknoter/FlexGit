@@ -228,21 +228,31 @@ public class SquashMergeTests
         Assert.AreEqual(0, (await repo.GetStatusAsync()).Entries.Count);
     }
 
-    [TestMethod]
+    [DataTestMethod]
     [Timeout(120_000)]
-    public async Task SquashOverIgnoredFile_UndoRestoresIt()
+    [DataRow(true, DisplayName = "fast-forward squash")]
+    [DataRow(false, DisplayName = "squash with a merge")]
+    public async Task SquashOverIgnoredFile_UndoRestoresIt(bool fastForward)
     {
         using var sandbox = GitSandbox.Create();
-        var repo = await CreateScenarioAsync(sandbox, conflict: false);
+        var repo = await CreateScenarioAsync(sandbox, mainMoves: !fastForward, conflict: false);
         await sandbox.GitAsync(repo.WorkingDirectory, "switch", "--quiet", "feature");
         GitSandbox.WriteFile(repo, "build.log", "feature's log\n");
         await sandbox.GitAsync(repo.WorkingDirectory, "add", "--force", "build.log");
         await sandbox.GitAsync(repo.WorkingDirectory, "commit", "--quiet", "-m", "Track a log");
         await sandbox.GitAsync(repo.WorkingDirectory, "switch", "--quiet", "main");
-        await sandbox.CommitFileAsync(repo, ".gitignore", "*.log\n", "Ignore logs");
+        File.WriteAllText(Path.Combine(repo.GitDirectory, "info", "exclude"), "*.log\n");
         GitSandbox.WriteFile(repo, "build.log", "my ignored log\n");
 
         var merge = await repo.MergeAsync("feature", new MergeOptions { Squash = true });
+        if (!fastForward && merge.Status == MergeStatus.UntrackedFilesWouldBeOverwritten)
+        {
+            // git before 2.34 ("recursive") refuses to overwrite ignored files in a merge; ort overwrites them.
+            CollectionAssert.AreEqual(new[] { "build.log" }, merge.BlockingUntrackedFiles.ToArray());
+            Assert.AreEqual("my ignored log\n", GitSandbox.ReadFile(repo.WorkingDirectory, "build.log"));
+            Assert.AreEqual(RepositoryState.None, (await repo.GetStatusAsync()).State);
+            return;
+        }
         Assert.AreEqual(MergeStatus.Squashed, merge.Status, merge.Message);
         Assert.AreEqual("feature's log\n", GitSandbox.ReadFile(repo.WorkingDirectory, "build.log"), "precondition: git overwrites ignored files");
 

@@ -408,6 +408,27 @@ public class BranchControlTests
 
     [TestMethod]
     [Timeout(120_000)]
+    public async Task BlockingPaths_IgnoredFilesInTheWay_AreListedWhenGitNamesUntrackedFiles()
+    {
+        // git's "recursive" strategy (the default before 2.34) refuses to overwrite ignored files; ort overwrites them.
+        using var sandbox = GitSandbox.Create();
+        var repo = await CreateMergeScenarioAsync(sandbox, mainMoves: true);
+        File.WriteAllText(Path.Combine(repo.GitDirectory, "info", "exclude"), "d/\n*.txt\n");
+        GitSandbox.WriteFile(repo, "d/inner.txt", "my ignored file\n");
+        GitSandbox.WriteFile(repo, "other.txt", "ignored, but feature doesn't touch it\n");
+        var head = await repo.ResolveRevisionAsync("HEAD");
+        var feature = (await repo.ResolveRevisionAsync("feature"))!;
+
+        var (untracked, local) = await BlockingPathFinder.ForMergeAsync(repo.Context, head, feature, false, includeIgnored: true, CancellationToken.None);
+
+        CollectionAssert.AreEqual(new[] { "d/inner.txt" }, untracked);
+        Assert.AreEqual(0, local.Count);
+        var (withoutIgnored, _) = await BlockingPathFinder.ForMergeAsync(repo.Context, head, feature, false, includeIgnored: false, CancellationToken.None);
+        Assert.AreEqual(0, withoutIgnored.Count);
+    }
+
+    [TestMethod]
+    [Timeout(120_000)]
     public async Task Merge_LocalChanges_ListsTrackedFiles()
     {
         using var sandbox = GitSandbox.Create();
