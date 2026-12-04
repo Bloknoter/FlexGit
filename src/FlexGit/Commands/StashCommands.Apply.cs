@@ -93,7 +93,7 @@ namespace FlexGit
                 if (entry.HasUntrackedFiles)
                 {
                     var untrackedFiles = await ReadTreePathsAsync(entry.Sha + "^3", cancellationToken).ConfigureAwait(false);
-                    var clashes = untrackedFiles.Where(p => !removedByCheckout.Contains(p) && PathExists(p)).ToList();
+                    var clashes = untrackedFiles.Where(p => !removedByCheckout.Contains(p) && _undo.PathExists(p)).ToList();
                     if (clashes.Count > 0)
                         return UntrackedClash(entry, clashes);
                 }
@@ -157,7 +157,7 @@ namespace FlexGit
                     return refusal;
 
                 var paths = await ReadStashPathsAsync(entry, options.RestoreIndex, cancellationToken).ConfigureAwait(false);
-                var clashes = paths.Untracked.Where(PathExists).ToList();
+                var clashes = paths.Untracked.Where(_undo.PathExists).ToList();
                 if (clashes.Count > 0)
                     return UntrackedClash(entry, clashes);
 
@@ -177,8 +177,8 @@ namespace FlexGit
                 // Only paths whose working tree differs from the index need a snapshot of their own; the others are their
                 // index entries. A file the stash adds can also exist on disk as an ignored file, which status doesn't list.
                 var added = new HashSet<string>(paths.Tracked.Where(e => e.Change == DiffChangeKind.Added).Select(e => e.Path), StringComparer.Ordinal);
-                var snapshot = touched.Where(p => localChanges.Contains(p) || (added.Contains(p) && PathExists(p))).ToList();
-                var backup = await CreateBackupTreesAsync(snapshot, cancellationToken).ConfigureAwait(false);
+                var snapshot = touched.Where(p => localChanges.Contains(p) || (added.Contains(p) && _undo.PathExists(p))).ToList();
+                var backup = await _undo.CreateBackupTreesAsync(snapshot, cancellationToken).ConfigureAwait(false);
 
                 // From here on git changes files: finish consistently even if cancellation is requested.
                 var none = CancellationToken.None;
@@ -200,7 +200,7 @@ namespace FlexGit
                 if (result.Succeeded)
                 {
                     if (staged)
-                        await RestoreIndexEntriesAsync(backup.IndexTree, overlap, none).ConfigureAwait(false);
+                        await _undo.RestoreIndexEntriesAsync(backup.IndexTree, overlap, none).ConfigureAwait(false);
                     return new StashResult(StashStatus.Succeeded, $"Stash {verb} succeeded.", null, entry);
                 }
 
@@ -217,7 +217,7 @@ namespace FlexGit
                 }
 
                 if (staged)
-                    await RestoreIndexEntriesAsync(backup.IndexTree, overlap, none).ConfigureAwait(false);
+                    await _undo.RestoreIndexEntriesAsync(backup.IndexTree, overlap, none).ConfigureAwait(false);
                 var failure = Failure(result, entry);
                 return failure.Status == StashStatus.Conflicts ? new StashResult(StashStatus.Failed, failure.Message, failure.Error, entry) : failure;
             }
@@ -279,37 +279,9 @@ namespace FlexGit
             return StashParser.ParseNameStatus(result.StandardOutput);
         }
 
-        /// <summary>Restores these index entries from a tree; paths missing from it leave the index. Caller holds the lock.</summary>
-        private async Task RestoreIndexEntriesAsync(string tree, IReadOnlyCollection<string> repositoryPaths, CancellationToken cancellationToken)
-        {
-            if (repositoryPaths.Count == 0)
-                return;
-            var reset = Context.Request("reset", "--quiet", tree);
-            GitContext.AddPathspecsViaStdin(reset, repositoryPaths);
-            await Context.RunCheckedAsync(reset, cancellationToken).ConfigureAwait(false);
-        }
-
         private static StashResult UntrackedClash(StashEntry entry, List<string> clashes) =>
             new StashResult(StashStatus.UntrackedFilesWouldBeOverwritten,
                 "Untracked files of the stash already exist. Move or delete them first.", null, entry,
                 clashes.OrderBy(p => p, StringComparer.Ordinal).ToList());
-
-        /// <summary>A file, folder or link exists at this repository path (also a broken link).</summary>
-        private bool PathExists(string repositoryPath)
-        {
-            try
-            {
-                File.GetAttributes(_repository.GetFullPath(repositoryPath));
-                return true;
-            }
-            catch (UnauthorizedAccessException)
-            {
-                return true; // something is there, it just can't be read
-            }
-            catch (Exception e) when (e is IOException || e is ArgumentException || e is NotSupportedException)
-            {
-                return false; // FileNotFoundException, DirectoryNotFoundException (a parent is missing or is a file), invalid name
-            }
-        }
     }
 }

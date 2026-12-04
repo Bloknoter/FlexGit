@@ -18,7 +18,13 @@ namespace FlexGit
     {
         private readonly GitRepository _repository;
 
-        internal StashCommands(GitRepository repository) => _repository = repository;
+        private readonly UndoSupport _undo;
+
+        internal StashCommands(GitRepository repository)
+        {
+            _repository = repository;
+            _undo = new UndoSupport(repository, BackupRefPrefix);
+        }
 
         private GitContext Context => _repository.Context;
 
