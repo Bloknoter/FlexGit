@@ -11,6 +11,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - `TagInfo.TargetType` with `GitObjectType` (`Commit`, `Tree`, `Blob`, `Tag`): the type of the object an annotated tag points to (one level, so a tag of a tag reports `Tag`).
 - `History.GetCommitFilesAsync(commit)`: the files a commit changes (`CommitFile`: `Path`, `OriginalPath`, `Change`), compared with its first parent (the empty tree for a root commit), sorted by path. An unknown commit gives `GitErrorKind.NotFound`.
 - `Diff.GetCommitFileDiffAsync(commit, path, contextLines, originalPath)`: one file of a commit in the same `FileDiff` form as the stash and working-tree diffs. A path the commit didn't touch gives `DiffChangeKind.None`. Git LFS files are detected from the working tree's `.gitattributes`.
+- `Branches.ForcePushAsync(branch, remote, destination)`: a safe force push of a local branch to a named branch on a remote, which may have another name. It needs the destination's remote-tracking ref (`PushStatus.NoTrackingRef` without one), refuses when that ref holds commits the branch never had (if-includes, checked against the branch and its reflog), and pushes with `--force-with-lease` against it. A rejected push changes nothing on the remote.
+- `PushRefUpdate.RejectReason` (`PushRejectReason`: `NonFastForward`, `Stale`, `NotIntegrated`, `RemoteRejected`, `AlreadyExists`, `Other`) and `Reason` (git's text, such as the remote's reason), and `PushResult.RemoteMessages` (the `remote:` lines, for hook messages).
+- `Branches.ListCommitsOnlyOnAsync(reference, maxCount)`: the commits only one branch or remote-tracking branch has, not reachable from any other branch, remote-tracking branch, tag or a detached HEAD. Newest first, with the exact `TotalCount` (`CommitList`). Refs go to git on stdin, so thousands of them work.
+- `History.CountAsync(query)`: the exact number of commits a `LogQuery` selects (a revision, a range such as `main..feature`, explicit tips, all refs, a path, first parent), without listing them.
+- `MergeResult` and `RebaseResult`: `BlockingUntrackedFiles` and `BlockingLocalChanges` list the files that keep a merge (also `--squash` and fast-forward) or a rebase from starting, with the new status `UntrackedFilesWouldBeOverwritten`. Nothing is changed when git refuses.
+- Squash merges: while a squash merge's result is staged or stopped on conflicts, `GetStatusAsync` reports `RepositoryState.SquashMerging`, also for squash conflicts (`ConflictOverview.Operation`). `GetSquashMergeAsync()` returns the squashed revision, git's prepared message, the conflicted and touched paths, and `CanUndo`. `UndoSquashMergeAsync()` restores every path a squash FlexGit started touched, in the index and the working tree; it changes nothing and lists the files when they were changed after the squash. A leftover `SQUASH_MSG` without the squash's changes doesn't count.
+
+### Changed
+- A merge or rebase blocked only by untracked files reports `UntrackedFilesWouldBeOverwritten` instead of `LocalChangesWouldBeOverwritten`.
+- `ContinueMergeAsync` also commits a pending squash merge (with git's prepared message), and `CommitAsync` finishes one.
+- `History.CountAsync`, like `GetLogAsync` with `AllRefs`, leaves out `refs/flexgit/*`, where FlexGit keeps the undo data of stash applies and squash merges.
 
 ## [2.3.0] - 2026-12-03
 
