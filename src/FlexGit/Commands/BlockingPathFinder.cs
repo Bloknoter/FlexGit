@@ -69,7 +69,7 @@ namespace FlexGit
         }
 
         /// <summary>Every path that differs between two trees (no rename detection).</summary>
-        private static async Task<List<string>> ReadChangedPathsAsync(GitContext context, string from, string to, CancellationToken cancellationToken)
+        internal static async Task<List<string>> ReadChangedPathsAsync(GitContext context, string from, string to, CancellationToken cancellationToken)
         {
             var request = context.Request("diff-tree", "-r", "-z", "--name-only", "--no-renames", "--no-commit-id", from, to);
             request.ReadOnly = true;

@@ -103,7 +103,10 @@ namespace FlexGit
         /// <summary>Stage the combined changes without committing (<c>--squash</c>).</summary>
         public bool Squash { get; set; }
 
-        /// <summary>Merge commit message (null = git's default "Merge branch '...'").</summary>
+        /// <summary>
+        /// Merge commit message (null = git's default "Merge branch '...'"). git ignores it for a squash merge, which prepares
+        /// "Squashed commit of the following:" instead (<see cref="SquashMergeInfo.Message"/>): pass your message to the commit.
+        /// </summary>
         public string? Message { get; set; }
     }
 }

@@ -44,6 +44,8 @@ namespace FlexGit
                 }
 
                 var sha = await Context.TryRevParseAsync("HEAD", cancellationToken).ConfigureAwait(false);
+                // HEAD moved: a squash merge this commit finished no longer needs its undo data.
+                await ClearSquashRecordAsync(CancellationToken.None).ConfigureAwait(false);
                 return new CommitResult(CommitStatus.Committed, $"Committed {Short(sha)}.", sha, null);
             }
         }

@@ -173,7 +173,10 @@ namespace FlexGit
 
         /// <summary>
         /// Merges <paramref name="revision"/> (e.g. "feature" or "origin/main") into the current branch.
-        /// Conflicts leave the repository merging (<see cref="MergeStatus.Conflicts"/>).
+        /// Conflicts leave the repository merging (<see cref="MergeStatus.Conflicts"/>). A squash merge
+        /// (<see cref="MergeOptions.Squash"/>) that staged its result or stopped on conflicts leaves the repository
+        /// <see cref="RepositoryState.SquashMerging"/>: commit it (<see cref="CommitAsync"/>, <see cref="ContinueMergeAsync"/>) or
+        /// take it back with <see cref="UndoSquashMergeAsync"/>.
         /// </summary>
         public async Task<MergeResult> MergeAsync(string revision, MergeOptions? options = null, IProgress<GitProgress>? progress = null,
             CancellationToken cancellationToken = default)
@@ -198,6 +201,7 @@ namespace FlexGit
             using (await Context.LockAsync(cancellationToken).ConfigureAwait(false))
             {
                 var before = await Context.TryRevParseAsync("HEAD", cancellationToken).ConfigureAwait(false);
+                var snapshot = options.Squash ? await TrySnapshotForSquashAsync(before, revision, cancellationToken).ConfigureAwait(false) : null;
                 var result = await Context.RunAsync(request, cancellationToken).ConfigureAwait(false);
                 var after = await Context.TryRevParseAsync("HEAD", cancellationToken).ConfigureAwait(false);
 
@@ -205,9 +209,12 @@ namespace FlexGit
                 {
                     var upToDate = result.StandardOutput.IndexOf("Already up to date", StringComparison.OrdinalIgnoreCase) >= 0;
                     if (options.Squash)
-                        return upToDate
-                            ? new MergeResult(MergeStatus.UpToDate, "Already up to date.", after, null)
-                            : new MergeResult(MergeStatus.Squashed, "Changes are staged; commit to finish the squash merge.", after, null);
+                    {
+                        if (upToDate)
+                            return new MergeResult(MergeStatus.UpToDate, "Already up to date.", after, null);
+                        await RecordSquashAsync(snapshot, revision).ConfigureAwait(false);
+                        return new MergeResult(MergeStatus.Squashed, "Changes are staged; commit to finish the squash merge.", after, null);
+                    }
                     if (before == after)
                         return new MergeResult(MergeStatus.UpToDate, "Already up to date.", after, null);
                     if (await CountParentsAsync(after, cancellationToken).ConfigureAwait(false) > 1)
@@ -217,7 +224,13 @@ namespace FlexGit
 
                 var error = result.ToError();
                 if (await HasConflictsAsync(cancellationToken).ConfigureAwait(false))
-                    return new MergeResult(MergeStatus.Conflicts, "The merge produced conflicts. Resolve them, then continue.", after, error);
+                {
+                    if (!options.Squash)
+                        return new MergeResult(MergeStatus.Conflicts, "The merge produced conflicts. Resolve them, then continue.", after, error);
+                    await RecordSquashAsync(snapshot, revision).ConfigureAwait(false);
+                    return new MergeResult(MergeStatus.Conflicts,
+                        "The squash merge produced conflicts. Resolve them, then commit (or undo the squash merge).", after, error);
+                }
 
                 if (error.Kind == GitErrorKind.LocalChangesWouldBeOverwritten)
                     return await BlockedMergeAsync(revision, options, before, after, error, cancellationToken).ConfigureAwait(false);
@@ -249,7 +262,10 @@ namespace FlexGit
             return new MergeResult(status, message, after, error, untracked, local);
         }
 
-        /// <summary>Aborts a merge in progress and restores the pre-merge state.</summary>
+        /// <summary>
+        /// Aborts a merge in progress and restores the pre-merge state. A squash merge isn't a merge in progress for git
+        /// (<see cref="MergeStatus.NoMergeInProgress"/>): take it back with <see cref="UndoSquashMergeAsync"/>.
+        /// </summary>
         public async Task<MergeResult> AbortMergeAsync(CancellationToken cancellationToken = default)
         {
             using (await Context.LockAsync(cancellationToken).ConfigureAwait(false))
@@ -265,12 +281,22 @@ namespace FlexGit
             }
         }
 
-        /// <summary>Concludes a merge after all conflicts were resolved (commits with git's prepared message).</summary>
+        /// <summary>
+        /// Concludes a merge, or a pending squash merge (<see cref="RepositoryState.SquashMerging"/>), after all conflicts were
+        /// resolved: commits with git's prepared message. A squash merge's commit has one parent.
+        /// </summary>
         public async Task<MergeResult> ContinueMergeAsync(CancellationToken cancellationToken = default)
         {
             using (await Context.LockAsync(cancellationToken).ConfigureAwait(false))
             {
-                if (RepositoryStateDetector.Detect(GitDirectory) != RepositoryState.Merging)
+                var state = RepositoryStateDetector.Detect(GitDirectory);
+                if (state == RepositoryState.None && File.Exists(SquashMergeDetector.MessagePath(GitDirectory)))
+                {
+                    var status = await Context.ReadStatusAsync(new StatusOptions { UntrackedFiles = UntrackedFilesMode.All }, cancellationToken).ConfigureAwait(false);
+                    if (status.State == RepositoryState.SquashMerging)
+                        return await CommitSquashAsync(status, cancellationToken).ConfigureAwait(false);
+                }
+                if (state != RepositoryState.Merging)
                     return new MergeResult(MergeStatus.NoMergeInProgress, "No merge in progress.", null, null);
                 if (await HasConflictsAsync(cancellationToken).ConfigureAwait(false))
                     return new MergeResult(MergeStatus.Conflicts, "Resolve all conflicts before continuing.", null, null);

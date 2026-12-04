@@ -70,14 +70,15 @@ namespace FlexGit
         }
 
         /// <summary>
-        /// Writes a commit whose tree holds <c>index/</c> and <c>worktree/</c> and points this worktree's backup ref at it, so
-        /// gc keeps the snapshots. Uses a fixed identity: works without user.name/user.email and never signs.
+        /// Writes a commit whose tree holds the given trees as folders (e.g. <c>index/</c> and <c>worktree/</c>) and points this
+        /// worktree's backup ref at it, so gc keeps the snapshots. Uses a fixed identity: works without user.name/user.email
+        /// and never signs.
         /// </summary>
         /// <exception cref="GitCommandException">git failed.</exception>
-        public async Task<string> WriteBackupCommitAsync(string indexTree, string worktreeTree, string message, CancellationToken cancellationToken)
+        public async Task<string> WriteBackupCommitAsync(IEnumerable<(string Name, string Tree)> trees, string message, CancellationToken cancellationToken)
         {
             var mktree = Context.Request("mktree", "-z");
-            mktree.StandardInput = GitArguments.Utf8($"040000 tree {indexTree}\tindex\0040000 tree {worktreeTree}\tworktree\0");
+            mktree.StandardInput = GitArguments.Utf8(string.Concat(trees.Select(t => $"040000 tree {t.Tree}\t{t.Name}\0")));
             var tree = (await Context.RunCheckedAsync(mktree, cancellationToken).ConfigureAwait(false)).StandardOutput.Trim();
 
             var commitTree = Context.Request("commit-tree", "--no-gpg-sign", "-m", message, tree);
@@ -250,6 +251,20 @@ namespace FlexGit
             catch (Exception e) when (e is IOException || e is ArgumentException || e is NotSupportedException)
             {
                 return false; // FileNotFoundException, DirectoryNotFoundException (a parent is missing or is a file), invalid name
+            }
+        }
+
+        /// <summary>A file or a link (also one to a folder) is at this repository path; false for a folder or nothing.</summary>
+        public bool IsFileOrLink(string repositoryPath)
+        {
+            try
+            {
+                var attributes = File.GetAttributes(_repository.GetFullPath(repositoryPath));
+                return (attributes & FileAttributes.Directory) == 0 || (attributes & FileAttributes.ReparsePoint) != 0;
+            }
+            catch (Exception e) when (e is IOException || e is UnauthorizedAccessException || e is ArgumentException || e is NotSupportedException)
+            {
+                return false;
             }
         }
 

@@ -33,6 +33,7 @@ namespace FlexGit
             Rebase = new RebaseCommands(this);
             Lfs = new LfsCommands(this);
             Diff = new DiffCommands(this);
+            SquashUndo = new UndoSupport(this, SquashBackupRefPrefix);
         }
 
         internal GitContext Context { get; }
@@ -166,7 +167,10 @@ namespace FlexGit
                 return await Context.ReadStatusAsync(options, cancellationToken).ConfigureAwait(false);
         }
 
-        /// <summary>Returns the merge/rebase/... operation in progress (cheap: file checks only).</summary>
+        /// <summary>
+        /// Returns the merge/rebase/... operation in progress (cheap: file checks only). Never <see cref="RepositoryState.SquashMerging"/>:
+        /// a pending squash merge needs the status to tell it from git's leftover message file (<see cref="GetStatusAsync"/>).
+        /// </summary>
         public RepositoryState GetState() => RepositoryStateDetector.Detect(GitDirectory);
 
         /// <summary>Resolves a revision (branch, tag, "HEAD~1", ...) to a commit sha, or null if it doesn't exist.</summary>

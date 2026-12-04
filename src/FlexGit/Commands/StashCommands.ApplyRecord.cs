@@ -108,7 +108,8 @@ namespace FlexGit
             var none = CancellationToken.None;
             try
             {
-                var commit = await _undo.WriteBackupCommitAsync(indexTree, worktreeTree, "FlexGit stash apply backup (undo data)", none).ConfigureAwait(false);
+                var commit = await _undo.WriteBackupCommitAsync(new[] { ("index", indexTree), ("worktree", worktreeTree) }, "FlexGit stash apply backup (undo data)", none)
+                    .ConfigureAwait(false);
 
                 var record = new StashApplyRecord(stashSha, pop, merge, headSha, commit, indexTree, worktreeTree, touched);
                 var path = RecordPath;

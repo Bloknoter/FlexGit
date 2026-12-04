@@ -165,6 +165,16 @@ namespace FlexGit
             var result = await RunCheckedAsync(request, cancellationToken).ConfigureAwait(false);
             var status = StatusParser.Parse(result.StandardOutput);
             status.State = RepositoryStateDetector.Detect(GitDirectory);
+            if (status.State == RepositoryState.None && File.Exists(SquashMergeDetector.MessagePath(GitDirectory)))
+            {
+                // Whether the squash is still pending depends on the whole status, not just the requested paths.
+                var pending = options.Paths != null && options.Paths.Count > 0
+                    ? (await ReadStatusAsync(new StatusOptions { UntrackedFiles = options.UntrackedFiles }, cancellationToken).ConfigureAwait(false)).State ==
+                      RepositoryState.SquashMerging
+                    : SquashMergeDetector.IsPending(GitDirectory, status.State, status, SquashMergeDetector.CurrentRecord(GitDirectory, status));
+                if (pending)
+                    status.State = RepositoryState.SquashMerging;
+            }
             return status;
         }
 
