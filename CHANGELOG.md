@@ -3,7 +3,7 @@
 All notable changes to this library are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the library uses [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [2.4.0] - 2026-12-04
 
 ### Added
 - `LogQuery.Revisions`: explicit tips to walk from (shas, branches, tags, ...), sent to `git log --stdin`, so any number works. Each is checked like other refs. It overrides `Revision` and `AllRefs`; an empty list returns no commits.
